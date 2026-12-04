@@ -13,10 +13,12 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
+import android.content.res.Configuration
 import android.content.res.Resources
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Color.luminance
 import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.Typeface
@@ -43,7 +45,6 @@ import android.text.method.LinkMovementMethod
 import android.text.style.BackgroundColorSpan
 import android.text.util.Linkify
 import android.util.Base64
-import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.KeyEvent
@@ -51,7 +52,6 @@ import android.view.LayoutInflater
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
-import android.view.ViewTreeObserver
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
@@ -69,7 +69,7 @@ import android.widget.Toast
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.DrawableRes
-import androidx.appcompat.app.AppCompatDelegate
+import androidx.appcompat.app.AlertDialog
 import androidx.constraintlayout.widget.ConstraintLayout
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
@@ -78,7 +78,9 @@ import androidx.core.graphics.createBitmap
 import androidx.core.graphics.toColorInt
 import androidx.core.net.toUri
 import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.core.view.doOnPreDraw
 import androidx.core.view.isGone
 import androidx.core.view.isVisible
@@ -97,7 +99,6 @@ import io.noties.markwon.LinkResolverDef
 import io.noties.markwon.Markwon
 import io.noties.markwon.MarkwonConfiguration
 import io.noties.markwon.SoftBreakAddsNewLinePlugin
-import io.noties.markwon.SpanFactory
 import io.noties.markwon.core.MarkwonTheme
 import io.noties.markwon.ext.strikethrough.StrikethroughPlugin
 import io.noties.markwon.ext.tables.TablePlugin
@@ -107,10 +108,13 @@ import io.noties.markwon.html.HtmlPlugin
 import io.noties.markwon.image.coil.CoilImagesPlugin
 import io.noties.markwon.linkify.LinkifyPlugin
 import io.noties.markwon.movement.MovementMethodPlugin
+import io.noties.markwon.simple.ext.SimpleExtPlugin
 import io.noties.markwon.syntax.Prism4jThemeDarkula
 import io.noties.markwon.syntax.SyntaxHighlightPlugin
 import io.noties.prism4j.Prism4j
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -120,37 +124,60 @@ import kotlinx.serialization.json.buildJsonArray
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
-import io.noties.markwon.simple.ext.SimpleExtPlugin
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
-import kotlin.ranges.contains
-import kotlin.text.get
-import kotlin.text.set
+import kotlin.math.abs
+import kotlin.time.Duration.Companion.milliseconds
 
 interface OnKeyboardShortcutListener {
     fun handleKeyDown(keyCode: Int, event: KeyEvent?): Boolean
 }
 class ChatFragment : Fragment(R.layout.fragment_chat), OnKeyboardShortcutListener {
    // private var isFontUpdate = false
+   companion object {
+      // private const val READER_DIM_ALPHA = 0.35f
+       const val UI_REQUEST_KEY = "chat_ui_request"
+   }
+    private var pendingReaderMode = false
+    private var centerRetryJob: Job? = null
     private var menuClosedByTouch = false
+    private var isReadingMode = false
+    private var readerFocusPosition: Int? = null
+    private var readerDismissTouchListener: RecyclerView.SimpleOnItemTouchListener? = null
+
+    private var originalRvPaddingTop = -1
+    private var toolApprovalDialog: AlertDialog? = null
+    private var sawAwaitingResponse:Boolean  = false
+
+    private var originalRvPaddingBottom = -1
+
+    private lateinit var fullReaderButton: MaterialButton
+    // private var dimmingActive = false
     private lateinit var speechLauncher: ActivityResultLauncher<Intent>
     private lateinit var textToSpeech: TextToSpeech
+    private lateinit var floatingTranscribeButton: MaterialButton
     private var isSpeaking = false
+    private var isInputExpanded = false
     private var isShare = false
+    private lateinit var pttButton: MaterialButton
+    private var fromPtt = false
+
     private lateinit var chatFrameView: FrameLayout
-    private var dimOverlay: View? = null
+
     private var currentSpeakingPosition = -1
     private lateinit var settingsButton: MaterialButton
     private lateinit var homeButton: MaterialButton
+    private var recordStartMs = 0L
     private lateinit var presetsButton: MaterialButton
     private lateinit var presetsButton2: MaterialButton
     private lateinit var attachmentButton: MaterialButton
     private lateinit var topSettingsButton: MaterialButton
+    //private lateinit var readingKeyboardButton: MaterialButton
     private lateinit var topPresetsButton: MaterialButton
     private lateinit var extendedTopBarContainer: LinearLayout
-    private lateinit var topStreamButton: MaterialButton
+
     private lateinit var topReasoningButton: MaterialButton
     private lateinit var topWebSearchButton: MaterialButton
    // private lateinit var topConvoButton: MaterialButton
@@ -162,6 +189,8 @@ class ChatFragment : Fragment(R.layout.fragment_chat), OnKeyboardShortcutListene
     private var selectedAudioBytes: ByteArray? = null
     private var selectedAudioFormat: String? = null
     private var doVolScroll: Boolean = false
+
+    private var pttRestIconPx: Int = 0
     private var fromWater: Boolean = false
     private lateinit var plusButton: MaterialButton
     private lateinit var btnDecreaseFont: MaterialButton
@@ -188,31 +217,33 @@ class ChatFragment : Fragment(R.layout.fragment_chat), OnKeyboardShortcutListene
     private lateinit var speechButton: MaterialButton
     private lateinit var scrollToTopButton: MaterialButton
     private lateinit var scrollToBottomButton: MaterialButton
-    private lateinit var convoButton: MaterialButton
+
     private lateinit var saveChatButton: MaterialButton
     private lateinit var openSavedChatsButton: MaterialButton
     private lateinit var copyChatButton: MaterialButton
     private lateinit var buttonsRow2: LinearLayout
     private lateinit var chatInputContainer: LinearLayout
     private lateinit var expandedButtonContainer: LinearLayout
+    private lateinit var tempCopyButton: MaterialButton
     private lateinit var leftButtonContainer: LinearLayout
     private lateinit var rightButtonContainer: LinearLayout
     private lateinit var menuButton: MaterialButton
+    private lateinit var magicCorrectButton: MaterialButton
+    private lateinit var chatMemoryMenuButton: MaterialButton
+
     private lateinit var backcopyButton: MaterialButton
     private lateinit var backButton: MaterialButton
     private lateinit var progressBar: View
     private lateinit var pdfChatButton: MaterialButton
     private lateinit var systemMessageButton: MaterialButton
     private lateinit var topBarLayout: ConstraintLayout
-    private lateinit var streamButton: MaterialButton
     private lateinit var reasoningButton: MaterialButton
     private var ttsAvailable = true
     private lateinit var dateFmt: SimpleDateFormat
     private lateinit var timeFmt: SimpleDateFormat
     private lateinit var datetimeFmt: SimpleDateFormat
     private lateinit var humanFmt: SimpleDateFormat
-    private lateinit var fontsButton: MaterialButton
-    private lateinit var fontSizeButton: MaterialButton
+
     private lateinit var buttonsContainer: LinearLayout
     private lateinit var chatAdapter: ChatAdapter
     private lateinit var markwon: Markwon
@@ -222,8 +253,10 @@ class ChatFragment : Fragment(R.layout.fragment_chat), OnKeyboardShortcutListene
     private lateinit var previewImageView: ImageView
     private lateinit var centerWatermarkIcon: ImageView
     private lateinit var removeAttachmentButton: ImageButton
+
     private lateinit var headerContainer: LinearLayout
     private var overlayView: View? = null
+    private var tempCopyHideJob: Job? = null
     private lateinit var permissionLauncher: ActivityResultLauncher<String>
     private lateinit var cameraLauncher: ActivityResultLauncher<Intent>
     private var currentCameraUri: Uri? = null
@@ -243,8 +276,11 @@ class ChatFragment : Fragment(R.layout.fragment_chat), OnKeyboardShortcutListene
     )
     private var isScrollersEnabled = false     // 🔥 Cache → NO prefs/VM in onScroll
     private var isScrollProgressEnabled = false
+    private lateinit var chatInputRow: LinearLayout
+
     private var lastContentLength = 0
     private var hasScrolled = false
+    private var iconAnimator: ValueAnimator? = null
     private var mediaRecorder: MediaRecorder? = null
     private var voiceRecordFile: File? = null
     private var isRecording = false
@@ -446,23 +482,23 @@ class ChatFragment : Fragment(R.layout.fragment_chat), OnKeyboardShortcutListene
         // --- Initialize Views from fragment_chat.xml ---
         pdfChatButton = view.findViewById(R.id.pdfChatButton)
         systemMessageButton = view.findViewById(R.id.systemMessageButton)
-        streamButton = view.findViewById(R.id.streamButton)
+        floatingTranscribeButton = view.findViewById(R.id.floatingTranscribeButton)
         reasoningButton = view.findViewById(R.id.reasoningButton)
+        chatInputRow = view.findViewById(R.id.chatInputRow)
         webSearchButton = view.findViewById(R.id.webSearchButton)
         toolsButton = view.findViewById(R.id.toolsButton)
-        fontsButton = view.findViewById(R.id.fontsButton)
-        fontSizeButton = view.findViewById(R.id.fontSizeButton)
         scrollToBottomButton = view.findViewById(R.id.scrollToBottomButton)
         scrollToTopButton = view.findViewById(R.id.scrollToTopButton)
-        convoButton  = view.findViewById(R.id.convoButton)
         clearButton = view.findViewById(R.id.clearButton)
         utilityButton = view.findViewById(R.id.utilityButton)
+       // readingKeyboardButton = view.findViewById(R.id.readingKeyboardButton)
         speechButton = view.findViewById(R.id.speechButton)
         chatRecyclerView = view.findViewById(R.id.chatRecyclerView)
         chatEditText = view.findViewById(R.id.chatEditText)
         sendChatButton = view.findViewById(R.id.sendChatButton)
         extBG = view.findViewById(R.id.extBG)
         topBarLayout = view.findViewById(R.id.topBarLayout)
+
         fontSizeControlsContainer = view.findViewById(R.id.fontSizeControlsContainer)
         originalSendIcon = sendChatButton.icon
         resetChatButton = view.findViewById(R.id.resetChatButton)
@@ -476,18 +512,23 @@ class ChatFragment : Fragment(R.layout.fragment_chat), OnKeyboardShortcutListene
         buttonsRow2 = view.findViewById(R.id.buttonsRow2)
         chatInputContainer = view.findViewById(R.id.chatInputContainer)
         expandedButtonContainer = view.findViewById(R.id.expandedButtonContainer)
+        tempCopyButton = view.findViewById(R.id.tempCopyButton)
         leftButtonContainer = view.findViewById(R.id.leftButtonContainer)
         rightButtonContainer = view.findViewById(R.id.rightButtonContainer)
         extendedTopBarContainer =  view.findViewById(R.id.extendedTopBarContainer)
         topReasoningButton = view.findViewById(R.id.topReasoningButton)
         topWebSearchButton = view.findViewById(R.id.topWebSearchButton)
-        topStreamButton = view.findViewById(R.id.topStreamButton)
         //topConvoButton = view.findViewById(R.id.topConvoButton)
         topToolsButton = view.findViewById(R.id.topToolsButton)
 
         topPresetsButton = view.findViewById(R.id.topPresetsButton)
         topSettingsButton = view.findViewById(R.id.topSettingsButton)
+        fullReaderButton = view.findViewById(R.id.fullReaderButton)
         menuButton = view.findViewById(R.id.menuButton)
+        magicCorrectButton = view.findViewById(R.id.magicCorrectButton)
+        chatMemoryMenuButton = view.findViewById(R.id.chatMemoryMenuButton)
+        chatMemoryMenuButton.isVisible = true
+        updateChatMemoryButtonText()
         backcopyButton = view.findViewById(R.id.backcopyButton)
         homeButton = view.findViewById(R.id.homeButton)
         backButton = view.findViewById(R.id.backButton)
@@ -505,10 +546,32 @@ class ChatFragment : Fragment(R.layout.fragment_chat), OnKeyboardShortcutListene
         settingsButton = view.findViewById(R.id.settingsButton)
         presetsButton = view.findViewById(R.id.presetsButton)
         presetsButton2 = view.findViewById(R.id.presetsButton2)
-        arguments?.getString("shared_text")?.let { sharedText ->
-            setSharedText(sharedText)
-            arguments?.remove("shared_text") // To prevent re-processing
+        // AMOLED: swap input/topbar backgrounds (drawables can't follow the theme overlay)
+        val effectiveDark = when (sharedPreferencesHelper.getThemeMode()) {
+            SharedPreferencesHelper.THEME_DARK  -> true
+            SharedPreferencesHelper.THEME_LIGHT -> false
+            else -> (resources.configuration.uiMode and
+                    Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
         }
+        val amoledBg = effectiveDark && sharedPreferencesHelper.isAmoledModeEnabled()
+        chatInputContainer.setBackgroundResource(
+            if (amoledBg) R.drawable.bg_rounded_lin_blacker else R.drawable.bg_rounded_lin
+        )
+        headerContainer.setBackgroundResource(
+            if (amoledBg) R.drawable.bg_rounded_frameamoled else R.drawable.bg_rounded_frame
+        )
+
+        if (amoledBg) {
+            // Sets the background to solid black
+            buttonsRow2.setBackgroundColor("#000000".toColorInt())
+        } else {
+            // Sets the background to your XML drawable resource
+            buttonsRow2.setBackgroundResource(R.drawable.bg_charcoal_rounded)
+        }
+        applyHeaderButtonStrokes(amoledBg)
+        topBarLayout.setBackgroundResource(
+            if (amoledBg) R.drawable.bg_rounded_lin_blacker else R.drawable.bg_rounded_lin
+        )
         textToSpeech = TextToSpeech(requireContext()) { status ->
             if (status == TextToSpeech.SUCCESS) {
                 textToSpeech.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
@@ -606,70 +669,7 @@ class ChatFragment : Fragment(R.layout.fragment_chat), OnKeyboardShortcutListene
                 ttsAvailable = false
             }
         }
-        val prism4j = Prism4j(ExampleGrammarLocator())
-        val theme = Prism4jThemeDarkula.create()
-        val syntaxHighlightPlugin = SyntaxHighlightPlugin.create(prism4j, theme)
-
-// ✅ CRITICAL: Custom table theme FIRST
-        val customTableTheme = TableTheme.buildWithDefaults(requireContext())
-            .tableBorderColor(Color.LTGRAY)
-            .tableBorderWidth(2)
-            .tableCellPadding(8)  // Increased for better readability
-            .tableHeaderRowBackgroundColor("#121314".toColorInt())
-            .build()
-
-        markwon = Markwon.builder(requireContext())
-            // ✅ TablePlugin EARLY with custom theme
-            .usePlugin(TablePlugin.create(customTableTheme))
-
-            // Core plugins next
-            .usePlugin(HtmlPlugin.create())
-            .usePlugin(LinkifyPlugin.create(Linkify.WEB_URLS or Linkify.EMAIL_ADDRESSES))
-            .usePlugin(StrikethroughPlugin.create())
-            .usePlugin(SoftBreakAddsNewLinePlugin.create())
-            // ✅ TaskList before syntax/images
-            .usePlugin(TaskListPlugin.create(
-                "#007541".toColorInt(),
-                "#007541".toColorInt(),
-                "#F8F8F8".toColorInt()
-            ))
-
-            .usePlugin(syntaxHighlightPlugin)
-
-            // ✅ Images AFTER table/syntax
-            .usePlugin(CoilImagesPlugin.create(requireContext()))
-
-            // Movement method LAST (after table/images)
-           // .usePlugin(MovementMethodPlugin.create())
-            .usePlugin(MovementMethodPlugin.create(LinkMovementMethod.getInstance()))
-
-
-            // Custom plugins
-            .usePlugin(object : AbstractMarkwonPlugin() {
-                override fun configureConfiguration(builder: MarkwonConfiguration.Builder) {
-                    builder.linkResolver(LinkResolverDef())
-                }
-            })
-            .usePlugin(SimpleExtPlugin.create { plugin ->
-                plugin.addExtension(2, '=', SpanFactory { _, _ ->
-                    val typedValue = TypedValue()
-                    requireContext().theme.resolveAttribute(
-                        android.R.attr.textColorHighlight, typedValue, true
-                    )
-                    BackgroundColorSpan(typedValue.data)
-                })
-            })
-            .usePlugin(object : AbstractMarkwonPlugin() {
-                override fun configureTheme(builder: MarkwonTheme.Builder) {
-                    builder
-                        .codeTextColor(Color.LTGRAY)
-                        .codeBackgroundColor(Color.argb(128, 0, 0, 0))
-                        .codeBlockBackgroundColor(Color.argb(128, 0, 0, 0))
-                        .blockQuoteColor(Color.BLACK)
-                        .isLinkUnderlined(true)
-                }
-            })
-            .build()
+        markwon = buildMarkwon()
         // 🔥 Cache formatters (init once)
         dateFmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
         timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
@@ -692,6 +692,8 @@ class ChatFragment : Fragment(R.layout.fragment_chat), OnKeyboardShortcutListene
             }
             override fun afterTextChanged(s: android.text.Editable?) {
                 updateButtonVisibility()
+                magicCorrectButton.isVisible = !s.isNullOrEmpty()
+                updateMenuRowVisibilities()
             }
         })
         pdfGenerator = PdfGenerator(requireContext())
@@ -705,30 +707,101 @@ class ChatFragment : Fragment(R.layout.fragment_chat), OnKeyboardShortcutListene
         setupTextFilePicker()
         updateSystemMessageButtonState()
         updateInitialUI()
-        val rootView = view as FrameLayout // The root FrameLayout (fragment_container)
+        val rootView = view as FrameLayout
         overlayView = View(requireContext()).apply {
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
             visibility = View.GONE
-            setBackgroundColor(requireContext().getColor(android.R.color.transparent))
-            // This listener logic is now correct
+            elevation = 9f   // above floatingTranscribeButton (8dp) so it dims too
+            setBackgroundColor(Color.argb(204, 0, 0, 0))   // same 0.8 black you had
+
             setOnTouchListener { _, event ->
-                if (event.action == MotionEvent.ACTION_DOWN) {
-                    if (headerContainer.isVisible && isTouchOutsideHeader(event.rawX, event.rawY) && !isTouchOnMenuButton(event.rawX, event.rawY)) {
+                if (event.action != MotionEvent.ACTION_DOWN) return@setOnTouchListener false
+                if (!headerContainer.isVisible) return@setOnTouchListener false
+                val x = event.rawX
+                val y = event.rawY
+                when {
+                    // Inside the menu popup → pass through
+                    !isTouchOutsideHeader(x, y) -> false
+                    // NEW: on the menu button → pass through, let its own click
+                    // listener toggle the menu (prevents hide+show flash)
+                    isTouchOnMenuButton(x, y) -> false
+                    else -> {
                         hideMenu()
                         menuClosedByTouch = true
-                        // Return false to pass the touch to the button underneath
-                        return@setOnTouchListener false
+                        isTouchInside(chatFrameView, x, y)
                     }
                 }
-                // If touch is inside the header, let it pass through to the header
-                false
             }
+
         }
         rootView.addView(overlayView)
-        dimOverlay = view.findViewById<View>(R.id.dimOverlay)
+
+        viewModel.pendingToolApproval.observe(viewLifecycleOwner) { event ->
+            event.getContentIfNotHandled()?.let { pending ->
+                val dialogView = layoutInflater.inflate(R.layout.dialog_tool_approval, null)
+                val namesContainer = dialogView.findViewById<LinearLayout>(R.id.toolNamesContainer)
+                val paramsText = dialogView.findViewById<TextView>(R.id.toolParamsText)
+                val approveButton = dialogView.findViewById<com.google.android.material.button.MaterialButton>(R.id.approveButton)
+                val denyButton = dialogView.findViewById<com.google.android.material.button.MaterialButton>(R.id.denyButton)
+
+                // Resolve the theme's primary text color for the programmatically-added views
+                val typedValue = android.util.TypedValue()
+                requireContext().theme.resolveAttribute(android.R.attr.textColorPrimary, typedValue, true)
+                val primaryColor = androidx.core.content.ContextCompat.getColor(requireContext(), typedValue.resourceId)
+
+                // --- Tool names, one line each ---
+                pending.toolCalls.forEach { tc ->
+                    namesContainer.addView(
+                        TextView(requireContext()).apply {
+                            text = "•  ${tc.function.name}"
+                            textSize = 15f
+                            setTextColor("#a0610a".toColorInt())
+                        }
+                    )
+                }
+
+                // --- Parameters: pretty-printed JSON per tool, EACH CAPPED at 400 chars.
+                //     Per-tool (not total) so one huge make_file payload can never
+                //     starve the other tools' params out of view. Display-only —
+                //     approval/denial still operates on the full ToolCall objects.
+                paramsText.text = pending.toolCalls.joinToString("\n\n") { tc ->
+                    val pretty = runCatching {
+                        kotlinx.serialization.json.Json.parseToJsonElement(tc.function.arguments).toString()
+                    }.getOrDefault(tc.function.arguments)
+                    "«${tc.function.name}»\n${truncateForDisplay(pretty)}"
+                }
+
+                toolApprovalDialog = MaterialAlertDialogBuilder(
+                    requireContext(),
+                    com.google.android.material.R.style.ThemeOverlay_Material3_MaterialAlertDialog_Centered
+                )
+                    .setView(dialogView)
+                    .setOnCancelListener { viewModel.denyPendingTools() }   // tap-outside = deny, never dangle
+                    .create()
+
+                approveButton.setOnClickListener {
+                    toolApprovalDialog?.dismiss()
+                    viewModel.approvePendingTools()
+                }
+                denyButton.setOnClickListener {
+                    toolApprovalDialog?.dismiss()
+                    viewModel.denyPendingTools()
+                }
+
+                toolApprovalDialog?.show()
+
+                // --- Dim behind + orange outline ---
+                toolApprovalDialog?.window?.apply {
+                    setDimAmount(0.8f)
+                    //  setBackgroundDrawableResource(R.drawable.bg_ai_message_outlined)
+                }
+            }
+        }
+
+
         viewModel.activeChatModel.observe(viewLifecycleOwner) { model ->
             if (model != null) {
                 modelNameTextView.text = viewModel.getModelDisplayName(model)
@@ -814,10 +887,12 @@ class ChatFragment : Fragment(R.layout.fragment_chat), OnKeyboardShortcutListene
             // 2. The button in the Menu Area (presetsButton)
             // ONLY show in menu if it's NOT on the chat screen AND NOT in the top bar
             presetsButton.isVisible = !isPresetsOnChatScreen && !isTopBarEnabled
+            updateMenuRowVisibilities()
         }
         viewModel.chatMessages.observe(viewLifecycleOwner) { messages ->
             chatAdapter.setMessages(messages)
             val hasMessages = messages.isNotEmpty()
+            updateFloatingImmersiveVisibility()
             val isFeatureEnabled = sharedPreferencesHelper.getWatermarkSttEnabled()
             if (hasMessages || !isFeatureEnabled) {
                 // Disable if chat has messages OR feature is turned off in settings
@@ -931,9 +1006,12 @@ class ChatFragment : Fragment(R.layout.fragment_chat), OnKeyboardShortcutListene
             }
             saveChatButton.isEnabled = hasMessages
             resetChatButton.isEnabled = hasMessages
-           // pdfChatButton.isVisible = hasMessages
-            //copyChatButton.isVisible = hasMessages
-            buttonsRow2.isVisible = hasMessages
+            updateMenuRowVisibilities()
+            // NEW: consume pending reader-mode request from notification
+            if (pendingReaderMode) {
+                pendingReaderMode = false
+                chatRecyclerView.postDelayed({ enterReaderModeFromNotification() }, 100)
+            }
         }
 
         fun areAnimationsEnabled(context: Context): Boolean {
@@ -947,22 +1025,66 @@ class ChatFragment : Fragment(R.layout.fragment_chat), OnKeyboardShortcutListene
         }
 
         viewModel.isAwaitingResponse.observe(viewLifecycleOwner) { isAwaiting ->
+            if (isAwaiting) {
+                sawAwaitingResponse = true          // a real request started this session
+            }
+            // If the request chain died (stop button, timeout) while the
+// approval dialog was open, close the orphaned dialog.
+            if (!isAwaiting && toolApprovalDialog != null) {
+                toolApprovalDialog?.dismiss()
+                toolApprovalDialog = null
+            }
+
             if (!isAwaiting && sharedPreferencesHelper.getConversationModeEnabled()) {
                 val messages = viewModel.chatMessages.value ?: return@observe
                 if (messages.isNotEmpty()) {
                     val lastMessage = messages.last()
                     if (lastMessage.role == "assistant" &&
-                        viewModel.getMessageText(lastMessage.content) != "working...") {
+                        viewModel.getMessageText(lastMessage.content) != "working..." &&
+                        lastMessage.toolCalls == null) {
+                        // Speak directly — no ViewHolder needed, so it works
+                        // even if the user scrolled away and the bubble is off-screen
                         chatRecyclerView.post {
                             val position = messages.size - 1
-                            val holder = chatRecyclerView.findViewHolderForAdapterPosition(position) as? ChatAdapter.AssistantViewHolder
-                            holder?.ttsButton?.performClick()
+                            val text = viewModel.getMessageText(lastMessage.content)
+                            if (text.isNotEmpty()) {
+                                ForegroundService.stopTtsSpeaking()
+                                speakText(text, position)
+                            }
                         }
+
                     }
                 }
             }
-            if (!isAwaiting) {// && sharedPreferencesHelper.getStreamingPreference()) {
+            if (!isAwaiting){ //&& sharedPreferencesHelper.getStreamingPreference()) {
                 chatAdapter.finalizeStreaming()
+                // NEW: Auto reader mode on fresh, non-tool, non-error assistant messages
+
+
+                if (sawAwaitingResponse &&
+                    sharedPreferencesHelper.getAutoReaderModeOnResponse() &&
+                    !pendingReaderMode
+                ) {
+                    val messages = viewModel.chatMessages.value
+                    if (!messages.isNullOrEmpty()) {
+                        val lastMessage = messages.last()
+                        val isError = (lastMessage.content as? JsonPrimitive)
+                            ?.content?.startsWith("**Error:**") == true
+                        if (isFocusableAiMessage(lastMessage) && !isError) {
+                            val lastPos = messages.size - 1
+                            if (isReadingMode) {
+                                // A previous background response already put us in
+                                // reader mode — refocus on the NEW latest response
+                                readerFocusPosition = lastPos
+                                chatAdapter.setReaderFocus(lastPos)
+                                centerFocusedItem(lastPos)
+                            } else {
+                                toggleReadingMode(lastPos)
+                            }
+                        }
+                    }
+                }
+                sawAwaitingResponse = false
             }
             sendChatButton.isEnabled = true
             val materialButton = sendChatButton
@@ -1061,11 +1183,6 @@ class ChatFragment : Fragment(R.layout.fragment_chat), OnKeyboardShortcutListene
             }
         }
 
-        viewModel.isStreamingEnabled.observe(viewLifecycleOwner) { isEnabled ->
-            streamButton.isSelected = isEnabled
-            topStreamButton.isSelected = isEnabled
-        }
-
         viewModel.isWebSearchEnabled.observe(viewLifecycleOwner) { isEnabled ->
             webSearchButton.isSelected = isEnabled
             topWebSearchButton.isSelected = isEnabled
@@ -1127,6 +1244,12 @@ class ChatFragment : Fragment(R.layout.fragment_chat), OnKeyboardShortcutListene
         viewModel.isAdvancedReasoningOn.observe(viewLifecycleOwner) { isAdvanced ->
             updateReasoningButtonAppearance() // Call helper
         }
+        viewModel.reasoningVisibilityRefresh.observe(viewLifecycleOwner) { event ->
+            event.getContentIfNotHandled()?.let {
+                chatAdapter.notifyDataSetChanged()
+            }
+        }
+
         viewModel.isExtendedTopBarEnabled.observe(viewLifecycleOwner) { isTopBarEnabled ->
             updateExtendedTopBarVisibility(isTopBarEnabled)
             val isPresetsOnChatScreen = viewModel.isPresetsExtendedEnabled.value ?: false
@@ -1231,7 +1354,6 @@ class ChatFragment : Fragment(R.layout.fragment_chat), OnKeyboardShortcutListene
         viewModel.presetAppliedEvent.observe(viewLifecycleOwner) { event ->
             event.getContentIfNotHandled()?.let {
                 updateSystemMessageButtonState()
-                convoButton.isSelected = sharedPreferencesHelper.getConversationModeEnabled()
             }
         }
         /*viewModel.scrollToBottomEvent.observe(viewLifecycleOwner) { event ->
@@ -1320,6 +1442,10 @@ class ChatFragment : Fragment(R.layout.fragment_chat), OnKeyboardShortcutListene
         if (sharedPreferencesHelper.getKeepScreenOnPreference()) {
             requireActivity().window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
+        pttButton = view.findViewById(R.id.pttButton)
+        setupPttButton()
+        setupFloatingTranscribeButton()
+
         val notificationManager = context?.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
         if (notificationManager != null) {
             val channels = notificationManager.notificationChannels
@@ -1337,6 +1463,14 @@ class ChatFragment : Fragment(R.layout.fragment_chat), OnKeyboardShortcutListene
                 viewModel.updateMessageAt(position, newContent)
             }
         }
+        // Launched from Settings → Display & Theme (font / font size buttons)
+        parentFragmentManager.setFragmentResultListener(UI_REQUEST_KEY, viewLifecycleOwner) { _, bundle ->
+            when (bundle.getString("action")) {
+                "font_dialog" -> showFontPickerDialog()
+                "font_size"   -> showFontSizeControls()
+            }
+        }
+
         parentFragmentManager.setFragmentResultListener("prompt_request", this) { _, bundle ->
             val prompt = bundle.getString("prompt")
             prompt?.let {
@@ -1353,7 +1487,7 @@ class ChatFragment : Fragment(R.layout.fragment_chat), OnKeyboardShortcutListene
         updateModelSourceIndicator()
         val savedScale = sharedPreferencesHelper.getFontSizeCh()
         chatAdapter.updateFontSize(savedScale)
-        rootView.viewTreeObserver.addOnGlobalLayoutListener(object : ViewTreeObserver.OnGlobalLayoutListener {
+        /*rootView.viewTreeObserver.addOnGlobalLayoutListener(object : ViewTreeObserver.OnGlobalLayoutListener {
             override fun onGlobalLayout() {
                 // 1. IMPORTANT: Remove the listener immediately so it doesn't fire
                 // every time the layout changes (like when a message arrives)
@@ -1367,9 +1501,34 @@ class ChatFragment : Fragment(R.layout.fragment_chat), OnKeyboardShortcutListene
                 AppCompatDelegate.setDefaultNightMode(mode)
 
             }
-        })
+        })*/
         if (viewModel.activeModelIsLan()) {
             checkLocalNetworkPermission()
+        }
+        maybeShowLanTlsMigrationNotice()
+        // Clean up any orphaned voice recordings from previous sessions
+        clearStaleVoiceFiles()
+        // Clean up temp copies from previous tap-to-open sessions
+        clearStaleViewedImages()
+        ViewCompat.setOnApplyWindowInsetsListener(topBarLayout) { v, insets ->
+            if (!isReadingMode) {
+                val statusBars = insets.getInsets(WindowInsetsCompat.Type.statusBars())
+                v.setPadding(v.paddingLeft, statusBars.top, v.paddingRight, v.paddingBottom)
+            } else {
+                v.setPadding(v.paddingLeft, 0, v.paddingRight, v.paddingBottom)
+            }
+            insets
+        }
+        ViewCompat.setOnApplyWindowInsetsListener(chatInputContainer) { v, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
+            v.setPadding(
+                v.paddingLeft,
+                v.paddingTop,
+                v.paddingRight,
+                maxOf(ime.bottom, bars.bottom)   // whichever is on top right now
+            )
+            insets
         }
         // end onviewcreated
     }
@@ -1407,29 +1566,33 @@ class ChatFragment : Fragment(R.layout.fragment_chat), OnKeyboardShortcutListene
         newParent.addView(view)
     }
     private fun setInputExpandedState(expanded: Boolean) {
+        isInputExpanded = expanded
         val containerParams = chatInputContainer.layoutParams
         val editParams = chatEditText.layoutParams as LinearLayout.LayoutParams
+        val rowParams = chatInputRow.layoutParams as LinearLayout.LayoutParams   // ← NEW
 
-        // 1. Define the order for EXPANDED (Left-to-Right)
-        // Send button is last to make it rightmost
         val expandedOrder = listOf(
             menuButton, resetChatButton, speechButton, clearButton,
             utilityButton, systemMessageButton, sendChatButton
         )
-
-        // 2. Define the order for COLLAPSED (Top-to-Bottom)
         val leftCollapsed = listOf(menuButton, speechButton, clearButton, resetChatButton)
-        // Send button is first to make it stay at the top
         val rightCollapsed = listOf(sendChatButton, utilityButton, systemMessageButton)
 
         if (expanded) {
             containerParams.height = LinearLayout.LayoutParams.MATCH_PARENT
-            editParams.height = 0
+
+            // Row takes all vertical space EXCEPT the button strip below it
+            rowParams.height = 0
+            rowParams.weight = 1f                                                // ← NEW
+
+            editParams.width = 0
             editParams.weight = 1f
+            editParams.height = LinearLayout.LayoutParams.MATCH_PARENT
             chatEditText.maxLines = Integer.MAX_VALUE
+
+
             chatFrameView.visibility = View.GONE
 
-            // Use the horizontal order
             expandedOrder.forEach { btn ->
                 moveView(btn, expandedButtonContainer)
                 val params = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
@@ -1443,18 +1606,23 @@ class ChatFragment : Fragment(R.layout.fragment_chat), OnKeyboardShortcutListene
 
         } else {
             containerParams.height = LinearLayout.LayoutParams.WRAP_CONTENT
+
+            // Restore your XML default (match_parent behaves like wrap_content
+            // inside the wrap_content container when collapsed)
+            rowParams.height = LinearLayout.LayoutParams.MATCH_PARENT
+            rowParams.weight = 0f                                                // ← NEW
+
+            editParams.width = 0
+            editParams.weight = 1f
             editParams.height = LinearLayout.LayoutParams.MATCH_PARENT
-            editParams.weight = 0f
             chatEditText.maxLines = 5
+
             chatFrameView.visibility = View.VISIBLE
 
-            // Restore Left side in order
             leftCollapsed.forEach { btn ->
                 moveView(btn, leftButtonContainer)
                 applyCollapsedParams(btn)
             }
-
-            // Restore Right side in order (Send will be added first, so it sits at the top)
             rightCollapsed.forEach { btn ->
                 moveView(btn, rightButtonContainer)
                 applyCollapsedParams(btn)
@@ -1464,14 +1632,16 @@ class ChatFragment : Fragment(R.layout.fragment_chat), OnKeyboardShortcutListene
             leftButtonContainer.visibility = View.VISIBLE
             rightButtonContainer.visibility = View.VISIBLE
         }
+
         chatInputContainer.layoutParams = containerParams
         chatEditText.layoutParams = editParams
+        chatInputRow.layoutParams = rowParams                                    // ← NEW
     }
 
     // Helper to keep the code clean
     private fun applyCollapsedParams(btn: View) {
-        val size = (48 * resources.displayMetrics.density).toInt()
-        val margin = (2 * resources.displayMetrics.density).toInt()
+        val size = resources.getDimensionPixelSize(R.dimen.touch_target_size)
+        val margin = resources.getDimensionPixelSize(R.dimen.button_margin_small)
         val params = LinearLayout.LayoutParams(size, size)
         params.setMargins(0, 0, 0, margin)
         btn.layoutParams = params
@@ -1489,8 +1659,7 @@ class ChatFragment : Fragment(R.layout.fragment_chat), OnKeyboardShortcutListene
         ViewCompat.setOnApplyWindowInsetsListener(rootView) { _, insets ->
             val isKeyboardVisible = insets.isVisible(WindowInsetsCompat.Type.ime())
 
-            // If keyboard is gone AND we have focus, it means we need to close up shop
-            if (!isKeyboardVisible && chatEditText.hasFocus()) {
+            if (!isKeyboardVisible && isInputExpanded) {   // ← flag, not hasFocus()
                 setInputExpandedState(false)
                 chatEditText.clearFocus()
             }
@@ -1528,6 +1697,9 @@ class ChatFragment : Fragment(R.layout.fragment_chat), OnKeyboardShortcutListene
                         dialog.dismiss()
                     }
                     .setPositiveButton("Edit") { _, _ ->
+                        if (isReadingMode) {
+                            toggleReadingMode()
+                        }
                         selectedImageBytes = null
                         selectedImageMime = null
                         attachmentPreviewContainer.visibility = View.GONE
@@ -1557,6 +1729,13 @@ class ChatFragment : Fragment(R.layout.fragment_chat), OnKeyboardShortcutListene
 
                         // NEW: Get system message (as before)
                         val systemMessage = sharedPreferencesHelper.getSelectedSystemMessage().prompt
+                            .trim().takeIf { it.isNotBlank() }
+
+                        if (sharedPreferencesHelper.getAutoReaderModeOnResponse()) {
+                            // Reader mode will trigger when the response arrives — don't enter it on send
+                        } else if (sharedPreferencesHelper.getPreferFullscreenChat() && !isReadingMode) {
+                            toggleReadingMode()
+                        }
 
                         // NEW: Use specialized resend (keeps original UI, sends content)
                         viewModel.resendExistingPrompt(position, systemMessage)
@@ -1579,35 +1758,28 @@ class ChatFragment : Fragment(R.layout.fragment_chat), OnKeyboardShortcutListene
                     .show()
             },
             onDeleteMessage = { position ->
-                // NEW: Confirmation dialog (similar to edit/redo)
-                MaterialAlertDialogBuilder(requireContext())
+                val dialog = MaterialAlertDialogBuilder(requireContext())
                     .setTitle("Delete this message?")
                     .setMessage("This will remove the message and all following responses from the chat. This action cannot be undone.\n\nProceed?")
                     .setNegativeButton("Cancel") { dialog, _ ->
                         dialog.dismiss()
                     }
                     .setPositiveButton("Delete") { _, _ ->
-                        // Call ViewModel to delete (removes message + after)
                         viewModel.deleteMessageAt(position)
-
-                        // UI polish: Hide menu (if open), optional scroll to bottom
                         hideMenu()
                         chatRecyclerView.post {
                             if (chatAdapter.itemCount > 0) {
                                 layoutManager.scrollToPosition(chatAdapter.itemCount - 1)
                             }
                         }
-
-                        // Optional: Notification update
-                        /*if (ForegroundService.isRunningForeground && sharedPreferencesHelper.getNotiPreference()) {
-                            val apiIdentifier = viewModel.activeChatModel.value ?: "Unknown Model"
-                            val displayName = viewModel.getModelDisplayName(apiIdentifier)
-                            ForegroundService.updateNotificationStatusSilently(displayName, "Message deleted.")
-                        }*/
                     }
                     .setCancelable(true)
-                    .show()
-            },
+                    .create()
+
+                dialog.show()
+                dialog.window?.setBackgroundDrawableResource(R.drawable.rounded_dialog_bg_red)
+            }
+            ,
             onEditAssistantMessage = { position, currentRawText ->
                 val editFragment = EditMessageFragment.newInstance(position, currentRawText)
                 parentFragmentManager.beginTransaction()
@@ -1660,8 +1832,8 @@ class ChatFragment : Fragment(R.layout.fragment_chat), OnKeyboardShortcutListene
                     .add(R.id.fragment_container, HtmlPreviewFragment.newInstance(html))
                     .addToBackStack(null)
                     .commit()
-            }
-
+            },
+            onReadingMode = { position -> toggleReadingMode(position) }
         )
         chatRecyclerView.apply {
             adapter = chatAdapter
@@ -1676,6 +1848,7 @@ class ChatFragment : Fragment(R.layout.fragment_chat), OnKeyboardShortcutListene
             }
             override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
                 super.onScrolled(recyclerView, dx, dy)
+               // applyReadingFocusDim()   // no-ops (just a few float compares) when not dimming
                 if (isScrollProgressEnabled) {
                     updateScrollProgress()
                 }
@@ -1721,6 +1894,8 @@ class ChatFragment : Fragment(R.layout.fragment_chat), OnKeyboardShortcutListene
             textToSpeech.stop()
             textToSpeech.shutdown()
         }
+        toolApprovalDialog = null
+
         mediaRecorder?.release()
         mediaRecorder = null
         voiceRecordFile?.delete()
@@ -1799,6 +1974,7 @@ class ChatFragment : Fragment(R.layout.fragment_chat), OnKeyboardShortcutListene
             }
         }
         sendChatButton.setOnClickListener {
+            hideTempCopyButton()
             if (viewModel.isAwaitingResponse.value == true) {
                 hasScrolled = false
                 viewModel.cancelCurrentRequest()
@@ -1869,7 +2045,8 @@ $cleanContent
                 }
                 val substitutedPrompt = substituteVariables(prompt)  //#subpromptcode
                 val systemMessage = sharedPreferencesHelper.getSelectedSystemMessage()//#subpromptcode
-                val substitutedSystemPrompt = substituteVariables(systemMessage.prompt)//#subpromptcode
+                val substitutedSystemPrompt = substituteVariables(systemMessage.prompt).trim()
+                    .takeIf { it.isNotBlank() }   // null if empty → no system role sent
                 //if (prompt.isNotBlank() || selectedImageBytes != null) { //#subpromptcode replaced
                 if (substitutedPrompt.isNotBlank() || selectedImageBytes != null) { //#subpromptcode
                     /* if (!ForegroundService.isRunningForeground) {
@@ -1929,40 +2106,25 @@ $cleanContent
                     attachmentPreviewContainer.visibility = View.GONE
                     pendingFiles.clear()
                     updateAttachmentButton()
+                    if (sharedPreferencesHelper.getAutoReaderModeOnResponse()) {
+                        // Reader mode will trigger when the response arrives — don't enter it on send
+                    } else if (sharedPreferencesHelper.getPreferFullscreenChat() && !isReadingMode) {
+                        toggleReadingMode()
+                    }
                 }
             }
         }
         genButton.setOnClickListener {
             val model = viewModel.activeChatModel.value ?: return@setOnClickListener
 
-            val isGoogleImageModel = model.startsWith("google/", ignoreCase = true) &&
-                    model.contains("image", ignoreCase = true)
-
-            if (!isGoogleImageModel) {
-                Toast.makeText(
-                    requireContext(),
-                    "Image generation parameters only supported for Google image models",
-                    Toast.LENGTH_SHORT
-                ).show()
-                return@setOnClickListener
+            // All image generation models → OpenRouter /api/v1/images options (per-model)
+            lifecycleScope.launch {
+                val caps = viewModel.getImageGenCapabilities(model)
+                showImageGenOptionsDialog(model, caps)
             }
-
-            // Dialog options (match docs: 1:1, 16:9, etc.)
-            val aspectRatios = arrayOf("1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9")
-            val currentRatio = sharedPreferencesHelper.getGeminiAspectRatio() ?: "1:1"  // Default 1:1
-            val selectedIndex = aspectRatios.indexOf(currentRatio)
-
-            MaterialAlertDialogBuilder(requireContext())
-                .setTitle("Select Aspect Ratio")
-                .setSingleChoiceItems(aspectRatios, selectedIndex) { _, which ->
-                    val selectedRatio = aspectRatios[which]
-                    sharedPreferencesHelper.saveGeminiAspectRatio(selectedRatio)
-                  //  Toast.makeText(requireContext(), "Aspect ratio set to $selectedRatio", Toast.LENGTH_SHORT).show()
-                }
-                .setPositiveButton("OK") { _, _ -> /* Dialog dismisses */ }
-                .setNegativeButton("Cancel", null)
-                .show()
         }
+
+
 
         modelNameTextView.setOnClickListener {
             hideKeyboard()
@@ -2014,7 +2176,25 @@ $cleanContent
                 .addToBackStack(null)
                 .commit()
         }
+        /*readingKeyboardButton.setOnClickListener {
+            toggleReadingMode()          // exits reading mode (restores bars + input)
+            chatEditText.requestFocus()
+            chatEditText.showKeyboard()   // your existing View extension — shows IME
+        }
+        readingKeyboardButton.setOnLongClickListener {
+            if (isReadingMode) {
+                toggleReadingMode()   // exit reading mode first
+            }
+            hideKeyboard()
+            if (ContextCompat.checkSelfPermission(requireContext(), Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            } else {
+                startSpeechRecognition()
+            }
+            true
+        }*/
         resetChatButton.setOnLongClickListener {
+            hideTempCopyButton()
            /* if (ForegroundService.isRunningForeground && sharedPreferencesHelper.getNotiPreference()) {
                 val apiIdentifier = viewModel.activeChatModel.value ?: "Unknown Model"
                 val displayName = viewModel.getModelDisplayName(apiIdentifier)
@@ -2033,11 +2213,12 @@ $cleanContent
             true
         }
         resetChatButton.setOnClickListener {
+            hideTempCopyButton()
             if (viewModel.chatMessages.value.isNullOrEmpty()) {
                 return@setOnClickListener
             }
 
-            MaterialAlertDialogBuilder(requireContext())
+            val dialog =  MaterialAlertDialogBuilder(requireContext())
                 .setTitle("Start New Chat?")
                 .setMessage("Are you sure you want to clear the current conversation? This action cannot be undone.")
                 .setNegativeButton("Cancel") { dialog, which ->
@@ -2065,13 +2246,12 @@ $cleanContent
                     updateAttachmentButton()
                     chatAdapter.clearCache()
                 }
-                .show()
+                .create()
+            dialog.show()
+            dialog.window?.setBackgroundDrawableResource(R.drawable.rounded_dialog_bg_red)
         }
         centerWatermarkIcon.setOnTouchListener { v, event ->
-            // Check if the feature is enabled in settings
             val isFeatureEnabled = sharedPreferencesHelper.getWatermarkSttEnabled()
-
-            // Only allow interaction if feature is ON and chat is empty
             val isChatEmpty = viewModel.chatMessages.value.isNullOrEmpty()
 
             if (!isFeatureEnabled || !isChatEmpty) {
@@ -2080,45 +2260,45 @@ $cleanContent
 
             when (event.action) {
                 MotionEvent.ACTION_DOWN -> {
-                    // START RECORDING
+                    // Prevent parent scroll views from stealing the gesture
+                    v.parent?.requestDisallowInterceptTouchEvent(true)
+
                     if (ContextCompat.checkSelfPermission(requireContext(), Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
                         permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                     } else {
                         startVoiceRecording()
                         fromWater = true
-                        // Visual Feedback: Grow the icon
-                        v.animate()
-                            .scaleX(2.6f)
-                            .scaleY(2.6f)
-                            .setDuration(300)
-                            .start()
+                        v.animate().scaleX(2.6f).scaleY(2.6f).setDuration(300).start()
                     }
-                    true // Consume event
+                    true
+                }
+
+                MotionEvent.ACTION_MOVE -> {
+                    // Keep disallowing parent intercept while finger is moving/holding
+                    v.parent?.requestDisallowInterceptTouchEvent(true)
+                    true
                 }
 
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    // STOP RECORDING
+                    // Release parent lock and stop recording
+                    v.parent?.requestDisallowInterceptTouchEvent(false)
+
                     if (isRecording) {
                         stopVoiceRecording()
-
-                        // Visual Feedback: Reset icon size
-                        v.animate()
-                            .scaleX(1.0f)
-                            .scaleY(1.0f)
-                            .setDuration(300)
-                            .start()
+                        v.animate().scaleX(1.0f).scaleY(1.0f).setDuration(300).start()
                     }
-                    true // Consume event
+                    true
                 }
+
                 else -> false
             }
         }
+
 
 // IMPORTANT: Remove the OnLongClickListener to prevent conflict with OnTouchListener
         centerWatermarkIcon.setOnLongClickListener { true }
         topReasoningButton.setOnClickListener { reasoningButton.performClick() }
         topWebSearchButton.setOnClickListener { webSearchButton.performClick() }
-        topStreamButton.setOnClickListener { streamButton.performClick() }
        // topConvoButton.setOnClickListener { convoButton.performClick() }
         topPresetsButton.setOnClickListener { presetsButton.performClick() }
         topSettingsButton.setOnClickListener { settingsButton.performClick() }
@@ -2407,8 +2587,20 @@ $cleanContent
             }
         }
 
+        magicCorrectButton.setOnClickListener {
+            hideMenu()
+            correctInputText()
+        }
+
+        chatMemoryMenuButton.setOnClickListener {
+            hideMenu()
+            val dialog = ChatMemoryDialogFragment()
+            dialog.onMemoryChanged = { updateChatMemoryButtonText() }
+            dialog.show(childFragmentManager, "ChatMemoryDialogFragment")
+        }
 
         menuButton.setOnClickListener {
+            hideTempCopyButton()
             if (headerContainer.isVisible) {
                 hideMenu()
             } else {
@@ -2417,36 +2609,17 @@ $cleanContent
             }
         }
         menuButton.setOnLongClickListener {
-            val inputText = chatEditText.text.toString().trim()
-            if (inputText.isBlank()) {
-                Toast.makeText(requireContext(), "No text to correct", Toast.LENGTH_SHORT).show()
-            } else if (viewModel.activeChatApiKey.isBlank()) {
-                Toast.makeText(requireContext(), "API Key is not set.", Toast.LENGTH_SHORT).show()
-            } else {
-                menuButton.isSelected = true
-                menuButton.setIconResource(R.drawable.ic_magic)
-
-                lifecycleScope.launch {
-                    val corrected = viewModel.correctText(inputText)
-                    if (!corrected.isNullOrBlank()) {
-                        chatEditText.setText(corrected)
-                        chatEditText.setSelection(corrected.length)
-                    } else {
-                        Toast.makeText(
-
-                            requireContext(),
-                            "Correction failed",
-                            Toast.LENGTH_SHORT
-                        ).show()
-                    }
-                    menuButton.setIconResource(R.drawable.ic_menudot)
-                    menuButton.isSelected = false
-                }
-            }
+            correctInputText()
             true
         }
 
+        fullReaderButton.setOnClickListener {
+            hideMenu()
+            toggleReadingMode()   // no focus position → full, non-dimmed reader mode
+        }
+
         settingsButton.setOnClickListener {
+            hideKeyboard()
             hideMenu()
             parentFragmentManager.beginTransaction()
                 .hide(this)
@@ -2514,188 +2687,12 @@ $cleanContent
             true // Consume the long click
         }
 
-        streamButton.setOnClickListener {
-            val currentModel = viewModel.activeChatModel.value ?: ""
-            val isLyria = currentModel.contains("google/lyria", ignoreCase = true)
-            val isStreamEnabled = viewModel.isStreamingEnabled.value ?: false
 
-            if (isLyria && isStreamEnabled) {
-                // Prevent turning off streaming for Lyria
-                Toast.makeText(requireContext(), "Streaming is required for Lyria music models.", Toast.LENGTH_SHORT).show()
-            } else {
-                // Normal toggle for other models or if turning it ON for Lyria
-                viewModel.toggleStreaming()
-            }
-        }
 
         reasoningButton.setOnClickListener {
             viewModel.toggleReasoning()
         }
-        fontSizeButton.setOnClickListener {
-            hideMenu()
-            fontSizeControlsContainer.visibility = View.VISIBLE
 
-        }
-        fontsButton.setOnClickListener {
-            hideMenu()
-
-            // Define font options (display name, font res ID or null for system default, style res ID)
-            val fontOptions = listOf(
-                Triple("System Default", null, R.style.Theme_Oxproxion),
-                Triple("Alan Sans Regular", R.font.alansans_regular, R.style.Font_AlanSansRegular),
-                Triple("Atkinson Mono", R.font.atkinsonhyperlegiblemono_regular, R.style.Font_AtkinsonhyperlegiblemonoRegular),
-                Triple("Atkinson Next", R.font.atkinsonhyperlegiblenext_regular, R.style.Font_AtkinsonhyperlegiblenextRegular),
-                Triple("Alexandria Regular", R.font.alexandria_regular, R.style.Font_AlexandriaRegular),
-                Triple("Arone Sans Regular", R.font.aronesans_regular, R.style.Font_AroneSansRegular),
-                Triple("Funnel Display Regular", R.font.funneldisplay_regular, R.style.Font_FunnelDisplayRegular),
-                Triple("Geologica Light", R.font.geologica_light, R.style.Font_GeologicaLight),
-                Triple("Google Sans Flex Regular", R.font.googlesansflex_regular, R.style.Font_GoogleSansFlexRegular),
-                Triple("Instrument Sans Regular", R.font.instrumentsans_regular, R.style.Font_InstrumentSansRegular),
-                Triple("Lexend Regular", R.font.lexend_regular, R.style.Font_LexendRegular),
-                Triple("Merriweather 24pt Regular", R.font.merriweather_24pt_regular, R.style.Font_Merriweather24ptRegular),
-                Triple("Merriweather Sans Light", R.font.merriweathersans_light, R.style.Font_MerriweathersansLight),
-                Triple("M Plus 2 Regular", R.font.mplus2_regular, R.style.Font_MPlus2Regular),
-                Triple("Nokora Regular", R.font.nokora_regular, R.style.Font_NokoraRegular),
-                Triple("Noto Sans Regular", R.font.notosans_regular, R.style.Font_NotoSansRegular),
-                Triple("Noto Serif", R.font.notoserif_regular, R.style.Font_NotoSerifRegular),
-                Triple("Open Sans Regular", R.font.opensans_regular, R.style.Font_OpenSansRegular),
-                Triple("Outfit Regular", R.font.outfit_regular, R.style.Font_OutfitRegular),
-                Triple("Poppins Regular", R.font.poppins_regular, R.style.Font_PoppinsRegular),
-                Triple("Readex Pro Regular", R.font.readexpro_regular, R.style.Font_ReadexProRegular),
-                Triple("Roboto Regular", R.font.roboto_regular, R.style.Font_RobotoRegular),
-                Triple("Roboto Serif Regular", R.font.robotoserif_regular, R.style.Font_RobotoSerifRegular),
-                Triple("Source Serif 4 Regular", R.font.sourceserif4_regular, R.style.Font_SourceSerif4Regular),
-                Triple("Tasa Orbiter Regular", R.font.tasaorbiter_regular, R.style.Font_TasaOrbiterRegular),
-                Triple("Ubuntu Sans Regular", R.font.ubuntusans_regular, R.style.Font_UbuntuSansRegular),
-                Triple("Vend Sans Regular", R.font.vendsans_regular, R.style.Font_VendSansRegular)
-            )
-
-            // Helper function: Maps fontResId to its string name (or "system_default" for null)
-            fun getFontNameFromRes(fontResId: Int?): String = when (fontResId) {
-                null -> "system_default"
-                R.font.alansans_regular -> "alansans_regular"
-                R.font.atkinsonhyperlegiblemono_regular -> "atkinsonhyperlegiblemono_regular"
-                R.font.atkinsonhyperlegiblenext_regular -> "atkinsonhyperlegiblenext_regular"
-                R.font.alexandria_regular -> "alexandria_regular"
-                R.font.notoserif_regular -> "notoserif_regular"
-                R.font.aronesans_regular -> "aronesans_regular"
-                R.font.funneldisplay_regular -> "funneldisplay_regular"
-                R.font.geologica_light -> "geologica_light"
-                R.font.googlesansflex_regular -> "googlesansflex_regular"
-                R.font.instrumentsans_regular -> "instrumentsans_regular"
-                R.font.lexend_regular -> "lexend_regular"
-                R.font.merriweather_24pt_regular -> "merriweather_24pt_regular"
-                R.font.merriweathersans_light -> "merriweathersans_light"
-                R.font.mplus2_regular -> "mplus2_regular"
-                R.font.nokora_regular -> "nokora_regular"
-                R.font.notosans_regular -> "notosans_regular"
-                R.font.opensans_regular -> "opensans_regular"
-                R.font.outfit_regular -> "outfit_regular"
-                R.font.poppins_regular -> "poppins_regular"
-                R.font.readexpro_regular -> "readexpro_regular"
-                R.font.roboto_regular -> "roboto_regular"
-                R.font.robotoserif_regular -> "robotoserif_regular"
-                R.font.sourceserif4_regular -> "sourceserif4_regular"
-                R.font.tasaorbiter_regular -> "tasaorbiter_regular"
-                R.font.ubuntusans_regular -> "ubuntusans_regular"
-                R.font.vendsans_regular -> "vendsans_regular"
-                else -> "geologica_light"  // Fallback
-            }
-
-            // Create the dialog first (to make it accessible in the adapter)
-            val dialog = MaterialAlertDialogBuilder(requireContext(), com.google.android.material.R.style.ThemeOverlay_Material3_MaterialAlertDialog_Centered)
-                .setTitle("Select Font")
-                .setNegativeButton("Cancel", null)
-                .create()
-
-            // Create a RecyclerView adapter for font previews
-            val adapter = object : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
-                override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RecyclerView.ViewHolder {
-                    val textView = TextView(parent.context).apply {
-                        layoutParams = ViewGroup.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.WRAP_CONTENT
-                        )
-                        setPadding(32, 16, 32, 16)  // Padding for touch targets
-                        textSize = 18f
-                        gravity = Gravity.CENTER
-                        isClickable = true
-                    }
-                    return object : RecyclerView.ViewHolder(textView) {}
-                }
-
-                override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
-                    val (displayName, fontResId, styleResId) = fontOptions[position]
-                    val textView = holder.itemView as TextView
-                    textView.text = displayName
-                    // Apply the font for preview (use system default if fontResId is null)
-                    textView.typeface = if (fontResId != null) {
-                        try {
-                            ResourcesCompat.getFont(textView.context, fontResId)
-                        } catch (e: Exception) {
-                            ResourcesCompat.getFont(textView.context, R.font.geologica_light)  // Fallback
-                        }
-                    } else {
-                        Typeface.DEFAULT  // System default font
-                    }
-
-                    // Highlight current font in #a0610a (using helper for isSelected)
-                    val currentFont = sharedPreferencesHelper.getSelectedFont()
-                    val fontName = getFontNameFromRes(fontResId)
-                    val isSelected = fontName == currentFont
-                    if (isSelected) {
-                        textView.setTextColor("#a0610a".toColorInt())  // High contrast for readability
-                    } else {
-                        textView.setTextColor(Color.WHITE)  // Default text color
-                    }
-
-                    // On tap: Save, apply, dismiss (using helper for fontName)
-                    textView.setOnClickListener {
-                        val fontName = getFontNameFromRes(fontResId)
-                        sharedPreferencesHelper.saveSelectedFont(fontName)
-
-                        // Manual font update for static views (e.g., chatEditText)
-                        val newTypeface = if (fontResId != null) {
-                            try {
-                                ResourcesCompat.getFont(requireContext(), fontResId)
-                            } catch (e: Exception) {
-                                ResourcesCompat.getFont(requireContext(), R.font.geologica_light)
-                            }
-                        } else {
-                            Typeface.DEFAULT  // System default
-                        }
-                        // Apply to your static TextViews (add more as needed)
-                        chatEditText.typeface = newTypeface
-                        modelNameTextView.typeface = newTypeface
-                        chatAdapter.updateFont(newTypeface)
-
-                        dialog.dismiss()
-                    }
-                }
-
-                override fun getItemCount() = fontOptions.size
-            }
-
-            // Set up RecyclerView and show dialog
-            val recyclerView = RecyclerView(requireContext()).apply {
-                layoutManager = LinearLayoutManager(requireContext())
-                this.adapter = adapter
-            }
-            dialog.window?.setDimAmount(0.8f)
-
-            dialog.setView(recyclerView)
-            dialog.show()
-
-            // Force underline the title after showing
-            val titleView = dialog.findViewById<TextView>(androidx.appcompat.R.id.alertTitle)
-            titleView?.paintFlags = titleView.paintFlags or Paint.UNDERLINE_TEXT_FLAG
-        }
-        convoButton.setOnClickListener {
-            val currentState = sharedPreferencesHelper.getConversationModeEnabled()
-            val newState = !currentState
-            sharedPreferencesHelper.saveConversationModeEnabled(newState)
-            convoButton.isSelected = newState
-        }
         systemMessageButton.setOnLongClickListener {
             val defaultMessage = SharedPreferencesHelper(requireContext()).getDefaultSystemMessage()
             SharedPreferencesHelper(requireContext()).saveSelectedSystemMessage(defaultMessage)
@@ -2746,6 +2743,7 @@ $cleanContent
 
 
         utilityButton.setOnClickListener {
+            hideTempCopyButton()
             val clipboard = requireContext().getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             val clip = clipboard.primaryClip
             if (clip != null && clip.itemCount > 0) {
@@ -2787,11 +2785,26 @@ $cleanContent
             true
         }
         speechButton.setOnClickListener {
+            hideTempCopyButton()
+
+            // PTT mode: this button's only job is turning PTT off
+            if (isPttMode()) {
+                sharedPreferencesHelper.savePushToTalkEnabled(false)
+                updatePttButtonVisibility()
+                Toast.makeText(requireContext(), "Push to Talk off", Toast.LENGTH_SHORT).show()
+
+                // If we were in expanded PTT mode, collapse back to normal input
+                if (viewModel.isExpandableInputEnabled.value == true) {
+                    setInputExpandedState(false)
+                }
+                chatEditText.clearFocus()
+                return@setOnClickListener
+            }
+
+            // Normal mode: existing behavior unchanged
             if (isRecording) {
-                // If already recording, a single tap stops it
                 stopVoiceRecording()
             } else {
-                // If not recording, check permissions and start
                 if (ContextCompat.checkSelfPermission(requireContext(), Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
                     permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                 } else {
@@ -2799,7 +2812,9 @@ $cleanContent
                 }
             }
         }
+
         speechButton.setOnLongClickListener {
+            hideTempCopyButton()
             if (isRecording) {
                 stopVoiceRecording()
             } else {
@@ -2809,6 +2824,7 @@ $cleanContent
         }
 
         clearButton.setOnClickListener {
+            hideTempCopyButton()
             chatEditText.text.clear()
         }
         clearButton.setOnLongClickListener {
@@ -2860,8 +2876,6 @@ $cleanContent
             presetsButton.visibility = View.GONE
         }
         val hasText = !chatEditText.text.isNullOrEmpty()
-        convoButton.isSelected = sharedPreferencesHelper.getConversationModeEnabled()
-      //  topConvoButton.isSelected = sharedPreferencesHelper.getConversationModeEnabled()
         utilityButton.visibility = if (isExtended) View.VISIBLE else View.GONE
 
         if (isExtended) {
@@ -3111,65 +3125,76 @@ $cleanContent
         }
     }
     private fun updateButtonVisibility() {
-        // If both buttons are already gone (extended OFF), do nothing
         if (clearButton.isGone && speechButton.isGone) return
 
         val hasText = !chatEditText.text.isNullOrEmpty()
-        if (hasText) {
-            clearButton.visibility = View.VISIBLE
-            speechButton.visibility = View.GONE
-        } else {
-            clearButton.visibility = View.GONE
+
+        if (isPttMode()) {
+            // PTT mode: speechButton = "back to text" toggle, ALWAYS visible
+            speechButton.setIconResource(R.drawable.ic_keyboard)
             speechButton.visibility = View.VISIBLE
+            clearButton.visibility = if (hasText) View.VISIBLE else View.GONE
+        } else {
+            speechButton.setIconResource(R.drawable.ic_mic)
+            if (hasText) {
+                clearButton.visibility = View.VISIBLE
+                speechButton.visibility = View.GONE
+            } else {
+                clearButton.visibility = View.GONE
+                speechButton.visibility = View.VISIBLE
+            }
         }
     }
+
     override fun handleKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         when (keyCode) {
             KeyEvent.KEYCODE_VOLUME_UP -> {
-                val hasMessages = (viewModel.chatMessages.value?.size ?: 0) > 0
-                if (isSpeaking) {
-                    return false // Let the system handle Volume Up
+                if (isSpeaking) return false // Let the system handle Volume Up
+
+                // NEW: Singular reading mode → step to the PREVIOUS AI bubble (skip user bubbles)
+                if (doVolScroll && isReadingMode && readerFocusPosition != null) {
+                    when {
+                        event?.isLongPress == true -> jumpReaderFocus(toEnd = false) // first AI bubble
+                        event?.repeatCount == 0 -> stepReaderFocus(forward = false)
+                    }
+                    return true // always consume so volume doesn't change while reading
                 }
+
+                // Existing behavior (full reader mode / normal chat) — unchanged
+                val hasMessages = (viewModel.chatMessages.value?.size ?: 0) > 0
                 if (doVolScroll && hasMessages) {
                     when {
                         event?.isLongPress == true -> {
                             scrollToTopButton.performClick()
                             scrollToPreviousScreen()
                         }
-                        event?.repeatCount == 0 -> {
-                            scrollToPreviousScreen()
-                            // Find what's at the top now
-                            /*  val firstPos = layoutManager.findFirstVisibleItemPosition()
-                              if (firstPos > 0) {
-                                  // Jump to the message exactly above the current top one
-                                  layoutManager.scrollToPositionWithOffset(firstPos - 1, -12)
-                              }*/
-                        }
+                        event?.repeatCount == 0 -> scrollToPreviousScreen()
                     }
                     return true
                 }
             }
 
             KeyEvent.KEYCODE_VOLUME_DOWN -> {
-                val messages = viewModel.chatMessages.value ?: emptyList()
-                if (isSpeaking) {
-                    return false // Let the system handle Volume Down
+                if (isSpeaking) return false // Let the system handle Volume Down
+
+                // NEW: Singular reading mode → step to the NEXT AI bubble (skip user bubbles)
+                if (doVolScroll && isReadingMode && readerFocusPosition != null) {
+                    when {
+                        event?.isLongPress == true -> jumpReaderFocus(toEnd = true) // last AI bubble
+                        event?.repeatCount == 0 -> stepReaderFocus(forward = true)
+                    }
+                    return true
                 }
+
+                // Existing behavior — unchanged
+                val messages = viewModel.chatMessages.value ?: emptyList()
                 if (doVolScroll && messages.isNotEmpty()) {
                     when {
                         event?.isLongPress == true -> {
                             scrollToBottomButton.performClick()
                             scrollToNextScreen()
                         }
-                        event?.repeatCount == 0 -> {
-                            scrollToNextScreen()
-                            // Find what's at the top now
-                            /*  val firstPos = layoutManager.findFirstVisibleItemPosition()
-                              if (firstPos < messages.size - 1) {
-                                  // Jump so the next message in the list becomes the new top message
-                                  layoutManager.scrollToPositionWithOffset(firstPos + 1, -12)
-                              }*/
-                        }
+                        event?.repeatCount == 0 -> scrollToNextScreen()
                     }
                     return true
                 }
@@ -3180,31 +3205,65 @@ $cleanContent
         return false // Event not handled by this fragment
     }
     private fun showMenu() {
+        liftHeaderAboveDim()                    // menu popup above the dim layer
         overlayView?.visibility = View.VISIBLE
         headerContainer.visibility = View.VISIBLE
-        (chatFrameView as ViewGroup).bringChildToFront(headerContainer)
-        dimOverlay?.visibility = View.VISIBLE
-        centerWatermarkIcon.animate()
-            .alpha(0f)
-            .setDuration(300)
-            .start()
-
+        updateChatMemoryButtonText()
+        chatMemoryMenuButton.isVisible = true
+        updateMenuRowVisibilities()
+        centerWatermarkIcon.animate().alpha(0f).setDuration(300).start()
     }
-    private fun hideMenu() {
-        dimOverlay?.visibility = View.GONE
-        headerContainer.visibility = View.GONE
-        overlayView?.visibility = View.GONE
 
-        // Only restore watermark if the chat is empty
+    private fun hideMenu() {
+        overlayView?.visibility = View.GONE
+        headerContainer.visibility = View.GONE
+        returnHeaderToChatFrame()
+
         val hasMessages = !(viewModel.chatMessages.value.isNullOrEmpty())
         if (!hasMessages) {
             centerWatermarkIcon.visibility = View.VISIBLE
-            centerWatermarkIcon.animate()
-                .alpha(0.50f)
-                .setDuration(300)
-                .start()
+            centerWatermarkIcon.animate().alpha(0.50f).setDuration(300).start()
         }
     }
+
+
+    private fun applyPttRestIconSize() {
+        pttButton.post {
+            val shortestSide = minOf(pttButton.width, pttButton.height)
+            // Icon = ~45% of the button, but never smaller than 64dp
+            val minPx = (64 * resources.displayMetrics.density).toInt()
+            pttRestIconPx = (shortestSide * 0.45f).toInt().coerceAtLeast(minPx)
+            pttButton.iconSize = pttRestIconPx
+        }
+    }
+    private fun correctInputText() {
+        val inputText = chatEditText.text.toString().trim()
+        when {
+            inputText.isBlank() -> return
+            viewModel.activeChatApiKey.isBlank() ->
+                Toast.makeText(requireContext(), "API Key is not set.", Toast.LENGTH_SHORT).show()
+            else -> {
+                magicCorrectButton.isSelected = true
+                lifecycleScope.launch {
+                    val corrected = viewModel.correctText(inputText)
+                    if (!corrected.isNullOrBlank()) {
+                        chatEditText.setText(corrected)
+                        chatEditText.setSelection(corrected.length)
+                    } else {
+                        Toast.makeText(requireContext(), "Correction failed", Toast.LENGTH_SHORT).show()
+                    }
+                    magicCorrectButton.isSelected = false
+                }
+            }
+        }
+    }
+
+    private fun updateChatMemoryButtonText() {
+        val count = sharedPreferencesHelper.getChatMemoryCount()
+        chatMemoryMenuButton.text = if (count == Int.MAX_VALUE) "All" else count.toString()
+    }
+
+
 
     private fun scrollToPreviousScreen() {
         chatRecyclerView.post {
@@ -3274,6 +3333,176 @@ $cleanContent
             showAttachedFiles()
             true
         }
+    }
+    private fun animatePttIcon(scaleUp: Boolean, targetColorHex: String) {
+        iconAnimator?.cancel()
+
+        val startSize = pttButton.iconSize
+        val endSize = if (scaleUp) {
+            (pttRestIconPx * 1.4f).toInt()          // pressed: 40% bigger
+        } else {
+            if (pttRestIconPx > 0) pttRestIconPx     // released: back to computed rest size
+            else (64 * resources.displayMetrics.density).toInt()
+        }
+
+        iconAnimator = ValueAnimator.ofInt(startSize, endSize).apply {
+            duration = 180
+            addUpdateListener { animator ->
+                pttButton.iconSize = animator.animatedValue as Int
+            }
+            start()
+        }
+        pttButton.iconTint = ColorStateList.valueOf(targetColorHex.toColorInt())
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun setupPttButton() {
+        updatePttButtonVisibility()
+
+        pttButton.setOnTouchListener { v, event ->
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    v.parent?.requestDisallowInterceptTouchEvent(true)
+                    if (ContextCompat.checkSelfPermission(
+                            requireContext(), Manifest.permission.RECORD_AUDIO
+                        ) != PackageManager.PERMISSION_GRANTED
+                    ) {
+                        permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    } else {
+                        startVoiceRecording()
+                        fromPtt = true
+                        // Grow the icon to 52dp and turn it red/active
+                        animatePttIcon(scaleUp = true, targetColorHex = "#ff0002")
+                    }
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    v.parent?.requestDisallowInterceptTouchEvent(true)
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    v.parent?.requestDisallowInterceptTouchEvent(false)
+                    // Return to normal 32dp and original gray tint
+                    animatePttIcon(scaleUp = false, targetColorHex = "#A8A8A8")
+                    if (isRecording) stopVoiceRecording()
+                    true
+                }
+                else -> false
+            }
+        }
+        pttButton.setOnLongClickListener { true }
+    }
+
+
+    private fun isPttMode(): Boolean =
+        sharedPreferencesHelper.getPushToTalkEnabled() &&
+                sharedPreferencesHelper.getVoiceInputProvider() != "off"
+
+    private fun updatePttButtonVisibility() {
+        if (!::pttButton.isInitialized) return
+        val ptt = isPttMode()
+
+        pttButton.visibility = if (ptt) View.VISIBLE else View.GONE
+
+        // PTT owns the whole input area — text box hidden whenever PTT is on.
+        // This is correct in BOTH states:
+        //   collapsed PTT  -> GONE (PTT fills the row)
+        //   expanded PTT   -> GONE (PTT fills the screen)
+        //   expanded normal-> VISIBLE (full-height text box, as before)
+        chatEditText.visibility = if (ptt) View.GONE else View.VISIBLE
+        if (ptt) applyPttRestIconSize()   // ← size the icon once the button is actually laid out
+
+        updateButtonVisibility()   // keep the keyboard-toggle icon in sync
+    }
+    @SuppressLint("ClickableViewAccessibility")
+    private fun setupFloatingTranscribeButton() {
+        updateFloatingImmersiveVisibility()
+
+        // Restore saved drag position (if any)
+        val (savedX, savedY) = sharedPreferencesHelper.getFloatingTranscribePos()
+        if (savedX >= 0 && savedY >= 0) {
+            floatingTranscribeButton.post {
+                val lp = floatingTranscribeButton.layoutParams as FrameLayout.LayoutParams
+                lp.leftMargin = savedX
+                lp.topMargin = savedY
+                lp.gravity = Gravity.TOP or Gravity.START
+                floatingTranscribeButton.layoutParams = lp
+            }
+        }
+
+        var initialX = 0
+        var initialY = 0
+        var initialTouchX = 0f
+        var initialTouchY = 0f
+        var isDragging = false
+
+        floatingTranscribeButton.setOnTouchListener { v, event ->
+            val lp = v.layoutParams as FrameLayout.LayoutParams
+
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    // ✅ Measure REAL position: convert view coords → parent-relative margins.
+                    // Works regardless of gravity (end-anchored XML default, or start-anchored saved pos).
+                    val parentLoc = IntArray(2)
+                    val viewLoc = IntArray(2)
+                    (v.parent as View).getLocationOnScreen(parentLoc)
+                    v.getLocationOnScreen(viewLoc)
+
+                    initialX = viewLoc[0] - parentLoc[0]
+                    initialY = viewLoc[1] - parentLoc[1]
+                    initialTouchX = event.rawX
+                    initialTouchY = event.rawY
+                    isDragging = false
+                    true
+                }
+
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = event.rawX - initialTouchX
+                    val dy = event.rawY - initialTouchY
+
+                    if (!isDragging && (abs(dx) > 10 || abs(dy) > 10)) {
+                        isDragging = true
+                        // Switch to START gravity ONCE, using the measured position,
+                        // so the button stays exactly where it visually is.
+                        lp.gravity = Gravity.TOP or Gravity.START
+                        lp.leftMargin = initialX
+                        lp.topMargin = initialY
+                    }
+
+                    if (isDragging) {
+                        lp.leftMargin = initialX + dx.toInt()
+                        lp.topMargin = initialY + dy.toInt()
+                        v.layoutParams = lp
+                    }
+                    true
+                }
+
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (isDragging) {
+                        sharedPreferencesHelper.saveFloatingTranscribePos(
+                            lp.leftMargin, lp.topMargin
+                        )
+                    } else if (event.action == MotionEvent.ACTION_UP) {
+                        toggleReadingMode()
+                    }
+                    true
+                }
+
+                else -> false
+            }
+        }
+    }
+
+
+
+
+    private fun updateFloatingImmersiveVisibility() {
+        if (!::floatingTranscribeButton.isInitialized) return
+        val enabled = sharedPreferencesHelper.getFloatingTranscribeEnabled()
+        val hasMessages = !(viewModel.chatMessages.value.isNullOrEmpty())
+        // Show on chat screen only with messages; always while in reading mode
+        floatingTranscribeButton.visibility =
+            if (enabled && (hasMessages || isReadingMode)) View.VISIBLE else View.GONE
     }
 
     private fun setupPlusButtonListener() {
@@ -3443,10 +3672,12 @@ $cleanContent
         super.onHiddenChanged(hidden)
         if (!hidden) {  // Fragment is now visible
             updateSystemMessageButtonState()
+            updatePttButtonVisibility()
+            chatAdapter.refreshBubbleColors()
            // chatEditText.requestFocus()
+            updateFloatingImmersiveVisibility()
+          //  chatRecyclerView.post { applyReadingFocusDim() }
             viewModel.checkAdvancedReasoningStatus()
-            convoButton.isSelected = sharedPreferencesHelper.getConversationModeEnabled()
-          //  topConvoButton.isSelected = sharedPreferencesHelper.getConversationModeEnabled()
         }
     }
     override fun onStop() {
@@ -3454,6 +3685,12 @@ $cleanContent
         backButton.visibility = View.GONE
         backcopyButton.visibility = View.GONE
         updateHomeButtonVisibility()
+        // Restore status bar if leaving while in reading mode
+        if (isReadingMode) {
+            val window = requireActivity().window
+            val insetsController = WindowCompat.getInsetsController(window, window.decorView)
+            insetsController.hide(WindowInsetsCompat.Type.systemBars())
+        }
     }
     override fun onResume() {
         super.onResume()
@@ -3463,6 +3700,12 @@ $cleanContent
        // val notificationManager = requireContext().getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         //notificationManager.cancel(2)
         ForegroundService.dismissNotificationIfNotSpeaking()
+        if (isReadingMode) {
+            val window = requireActivity().window
+            val insetsController = WindowCompat.getInsetsController(window, window.decorView)
+            insetsController.hide(WindowInsetsCompat.Type.systemBars())
+        }
+      //  chatRecyclerView.post { applyReadingFocusDim() }
 
         /*if (viewModel.isChatLoading.value == false) {
             if (viewModel.chatMessages.value.isNullOrEmpty()) {
@@ -3479,8 +3722,14 @@ $cleanContent
 
 
     fun onBackPressed(): Boolean {
-        if (viewModel.isExpandableInputEnabled.value == true && chatEditText.hasFocus()) {
+        if (isReadingMode) {
+            toggleReadingMode()
+            return true
+        }
+
+        if (isInputExpanded) {                          // ← flag, not hasFocus()
             setInputExpandedState(false)
+
         }
         chatEditText.clearFocus()
         if (headerContainer.isVisible) {
@@ -3530,98 +3779,109 @@ $cleanContent
             var parcelFd: ParcelFileDescriptor? = null
             var tempPdfFile: File? = null
             try {
-                // Try direct ParcelFileDescriptor (OpenDocument makes this reliable)
                 parcelFd = withContext(Dispatchers.IO) {
                     requireContext().contentResolver.openFileDescriptor(pdfUri, "r")
                 } ?: run {
-                    // Fallback copy (rare now)
-                   // Log.d("ChatFragment", "Direct access failed; copying PDF to cache...")
                     val inputStream = requireContext().contentResolver.openInputStream(pdfUri)
                         ?: run {
                             Toast.makeText(requireContext(), "No read access to PDF.", Toast.LENGTH_SHORT).show()
                             return@launch
                         }
 
-                    val cacheDir = requireContext().cacheDir
-                    tempPdfFile = File(cacheDir, "temp_pdf_${System.currentTimeMillis()}.pdf")
+                    tempPdfFile = File(requireContext().cacheDir, "temp_pdf_${System.currentTimeMillis()}.pdf")
                     withContext(Dispatchers.IO) {
                         inputStream.use { input ->
-                            FileOutputStream(tempPdfFile).use { output ->
-                                input.copyTo(output)
-                            }
+                            FileOutputStream(tempPdfFile).use { output -> input.copyTo(output) }
                         }
                     }
-                    inputStream.close()
-
                     ParcelFileDescriptor.open(tempPdfFile, ParcelFileDescriptor.MODE_READ_ONLY)
                 }
 
-                if (parcelFd == null) {
-                    Toast.makeText(requireContext(), "Failed to access PDF.", Toast.LENGTH_SHORT).show()
-                    return@launch
-                }
-
-                // Create renderer once, pass to branches (branches will close it)
-                val pdfRenderer = PdfRenderer(parcelFd)  // Local var for safety
-                val pageCount = pdfRenderer.pageCount
-
-                when {
-                    pageCount == 0 -> {
+                val pdfRenderer = PdfRenderer(parcelFd)
+                when (val pageCount = pdfRenderer.pageCount) {
+                    0 -> {
                         Toast.makeText(requireContext(), "PDF has no pages.", Toast.LENGTH_SHORT).show()
-                        pdfRenderer.close()  // Close if no pages
-                        return@launch
+                        pdfRenderer.close()
+                        parcelFd.close()
                     }
-                    pageCount == 1 -> {
-                        // Single page: Render and close immediately
+                    1 -> {
                         val bitmap = renderPdfPageToBitmap(pdfRenderer, 0)
                         processPdfBitmap(bitmap, "Page 1 of 1")
-                        pdfRenderer.close()  // Close here
+                        pdfRenderer.close()
+                        parcelFd.close()
+                        tempPdfFile?.delete()
                     }
                     else -> {
-                        // Multi-page: Pass renderer to dialog (dialog closes after selection)
-                        showPageSelectionDialog(pdfRenderer, pageCount)  // No pdfUri needed now
+                        // Ownership transfers to the dialog: IT closes renderer + fd + temp file
+                        showPageSelectionDialog(pdfRenderer, parcelFd!!, pageCount, tempPdfFile)
+                        parcelFd = null      // prevent double-close if something throws later
+                        tempPdfFile = null
                     }
                 }
             } catch (e: Exception) {
-              //  Log.e("ChatFragment", "PDF processing error", e)
-                val errorMsg = "Failed to process PDF: ${e.message}"
-                Toast.makeText(requireContext(), errorMsg, Toast.LENGTH_SHORT).show()
-            } finally {
-                // Only close parcelFd and temp file (renderer closed in branches)
-                try {
-                    parcelFd?.close()
-                    tempPdfFile?.delete()
-                } catch (e: Exception) {
-                 //   Log.e("ChatFragment", "Error closing PDF resources", e)
-                }
+                Toast.makeText(requireContext(), "Failed to process PDF: ${e.message}", Toast.LENGTH_SHORT).show()
+                // On any failure here, we still own the resources → close them
+                try { parcelFd?.close() } catch (_: Exception) {}
             }
         }
     }
 
 
-
-
     private suspend fun renderPdfPageToBitmap(renderer: PdfRenderer, pageIndex: Int): Bitmap {
         return withContext(Dispatchers.IO) {
             val page = renderer.openPage(pageIndex)
-            val width = (page.width * 1.5f).toInt() // Scale for quality (adjust if too big)
-            val height = (page.height * 1.5f).toInt()
-            val bitmap = createBitmap(width, height)
+            val scale = 2f
+            val width = (page.width * scale).toInt()
+            val height = (page.height * scale).toInt()
             val bounds = Rect(0, 0, width, height)
-            page.render(bitmap, bounds, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-            page.close()  // Close page immediately
+
+            // Pass 1: tiny probe render to determine polarity
+            val probeW = 64
+            val probeH = (64f * height / width).toInt().coerceAtLeast(1)
+            val probe = createBitmap(probeW, probeH)
+            page.render(probe, Rect(0, 0, probeW, probeH), null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
+
+            var darkPixels = 0
+            var totalOpaque = 0
+            val pixels = IntArray(probeW * probeH)
+            probe.getPixels(pixels, 0, probeW, 0, 0, probeW, probeH)
+            for (px in pixels) {
+                val alpha = (px ushr 24) and 0xFF
+                if (alpha > 32) {                       // only count actual ink
+                    totalOpaque++
+                    val lum = (0.299f * ((px shr 16) and 0xFF) +
+                            0.587f * ((px shr 8) and 0xFF) +
+                            0.114f * (px and 0xFF))
+                    if (lum < 128) darkPixels++
+                }
+            }
+            probe.recycle()
+
+            // Mostly-dark ink → light theme page → white bg.
+            // Mostly-light ink → dark theme page → black bg.
+            val bgColor = if (totalOpaque == 0 || darkPixels > totalOpaque / 2) Color.WHITE else Color.BLACK
+
+            // Pass 2: full render on chosen background
+            val bitmap = createBitmap(width, height)
+            bitmap.eraseColor(bgColor)
+            page.render(bitmap, bounds, null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
+            page.close()
             bitmap
         }
     }
 
 
     private suspend fun processPdfBitmap(bitmap: Bitmap, description: String) {
-        val byteArrayOutputStream = ByteArrayOutputStream()
-        bitmap.compress(Bitmap.CompressFormat.PNG, 100, byteArrayOutputStream)
-        val bytes = byteArrayOutputStream.toByteArray()
+        // ✅ Bracket @WorkerThread calls (compress + copy) in one IO block
+        val (bytes, previewBmp) = withContext(Dispatchers.IO) {
+            val byteArrayOutputStream = ByteArrayOutputStream()
+            bitmap.compress(Bitmap.CompressFormat.PNG, 100, byteArrayOutputStream)
+            byteArrayOutputStream.toByteArray() to bitmap.copy(Bitmap.Config.ARGB_8888, false)
+        }
 
         if (bytes.size > 12_000_000) {
             Toast.makeText(requireContext(), "PDF page too large (max 12MB). Try a different page.", Toast.LENGTH_SHORT).show()
+            previewBmp.recycle()
             bitmap.recycle()
             return
         }
@@ -3648,7 +3908,7 @@ $cleanContent
         // Set for ViewModel (enables bubble preview)
         viewModel.setPendingUserImageUri(pngUri.toString())
 
-        val previewBmp = bitmap.copy(Bitmap.Config.ARGB_8888, false)
+        // ✅ Lint now knows we're back on Main here → no more threading error
         previewImageView.setImageBitmap(previewBmp)
         attachmentPreviewContainer.visibility = View.VISIBLE
 
@@ -3656,13 +3916,19 @@ $cleanContent
 
         // Recycle originals
         bitmap.recycle()
-        // After copy
     }
 
 
 
 
-    private fun showPageSelectionDialog(pdfRenderer: PdfRenderer, pageCount: Int) {
+
+
+    private fun showPageSelectionDialog(
+        pdfRenderer: PdfRenderer,
+        parcelFd: ParcelFileDescriptor,
+        pageCount: Int,
+        tempPdfFile: File?
+    ) {
         val pageTitles = (1..pageCount).map { "Page $it" }.toTypedArray()
         var selectedPage = 0
 
@@ -3670,21 +3936,24 @@ $cleanContent
             .setTitle("Select PDF Page")
             .setSingleChoiceItems(pageTitles, 0) { _, which -> selectedPage = which }
             .setPositiveButton("Convert") { _, _ ->
-                // Launch coroutine: Render, process, then close
                 lifecycleScope.launch {
                     try {
                         val bitmap = renderPdfPageToBitmap(pdfRenderer, selectedPage)
                         processPdfBitmap(bitmap, "Page ${selectedPage + 1} of $pageCount")
+                    } catch (e: Exception) {
+                        Toast.makeText(requireContext(), "Render failed: ${e.message}", Toast.LENGTH_SHORT).show()
                     } finally {
-                        // Close renderer here (after use)—safe, no double-close
                         pdfRenderer.close()
+                        parcelFd.close()
+                        tempPdfFile?.delete()
                     }
                 }
             }
             .setNegativeButton("Cancel", null)
             .setOnCancelListener {
-                // Close if canceled (no render happened)
                 pdfRenderer.close()
+                parcelFd.close()
+                tempPdfFile?.delete()
             }
             .show()
     }
@@ -3938,6 +4207,222 @@ $cleanContent
         titleView?.paintFlags = titleView.paintFlags.or(Paint.UNDERLINE_TEXT_FLAG)
     }
 
+    private fun toggleReadingMode(focusPosition: Int? = null) {
+        isReadingMode = !isReadingMode
+        readerFocusPosition = if (isReadingMode) focusPosition else null
+        applyReadingMode()
+    }
+    fun enterReaderModeFromNotification() {
+        // Retry until the adapter has data, max ~1s
+        viewLifecycleOwner.lifecycleScope.launch {
+            var attempts = 0
+            while (attempts < 20) {
+                val lastPos = chatAdapter.lastAssistantPosition()
+                if (lastPos != null) {
+                    if (!isReadingMode) {
+                        toggleReadingMode(lastPos)
+                    } else {
+                        readerFocusPosition = lastPos
+                        applyReadingMode()
+                    }
+                    return@launch
+                }
+                delay(50.milliseconds)
+                attempts++
+            }
+            // Data never arrived — fall back to the observer-consumed flag
+            pendingReaderMode = true
+        }
+    }
+
+    /*private fun applyReadingFocusDim() {
+        val shouldDim = isReadingMode && sharedPreferencesHelper.getReadingFocusDimEnabled()
+
+        if (!shouldDim) {
+            // Repair stale dim left on views (cached views re-attach WITHOUT rebind)
+            for (i in 0 until chatRecyclerView.childCount) {
+                val child = chatRecyclerView.getChildAt(i)
+                if (child.alpha != 1f) child.alpha = 1f
+            }
+            dimmingActive = false
+            return
+        }
+        val count = chatRecyclerView.childCount
+        if (count == 0) return
+
+        val atBottom = !chatRecyclerView.canScrollVertically(1)
+        val atTop = !chatRecyclerView.canScrollVertically(-1)
+
+        // Whole chat fits on screen: nothing to focus → don't dim anything
+        if (atTop && atBottom) {
+            for (i in 0 until count) {
+                val child = chatRecyclerView.getChildAt(i)
+                if (child.alpha != 1f) child.alpha = 1f
+            }
+            dimmingActive = false
+            return
+        }
+
+        val rvCenter = chatRecyclerView.height / 2f
+
+        val focused: View? = when {
+            // Hard edges: first/last bubble physically can't reach the middle
+            atTop -> chatRecyclerView.getChildAt(0)
+            atBottom -> chatRecyclerView.getChildAt(count - 1)
+            // Reading line: first bubble whose bottom edge reaches the middle
+            else -> {
+                var pick: View? = null
+                for (i in 0 until count) {
+                    val child = chatRecyclerView.getChildAt(i)
+                    if (child.y + child.height >= rvCenter) {
+                        pick = child
+                        break
+                    }
+                }
+                pick ?: chatRecyclerView.getChildAt(count - 1)  // safety net
+            }
+        }
+
+        for (i in 0 until count) {
+            val child = chatRecyclerView.getChildAt(i)
+            child.alpha = if (child === focused) 1f else READER_DIM_ALPHA
+        }
+        dimmingActive = true
+
+    }*/
+
+    private fun installReaderDismissListener() {
+        if (readerDismissTouchListener != null) return
+        readerDismissTouchListener = object : RecyclerView.SimpleOnItemTouchListener() {
+            override fun onInterceptTouchEvent(rv: RecyclerView, e: MotionEvent): Boolean {
+                if (e.action != MotionEvent.ACTION_DOWN) return false
+                val pos = readerFocusPosition ?: return false
+                val itemView = rv.findViewHolderForAdapterPosition(pos)?.itemView ?: return false
+
+                // Touch coordinates are RecyclerView-local, same as child bounds
+                val insideItem = e.x >= itemView.left && e.x <= itemView.right &&
+                        e.y >= itemView.top && e.y <= itemView.bottom
+
+                if (!insideItem) {
+                    toggleReadingMode()   // exits reader mode (focus cleared)
+                    return true          // consume the tap
+                }
+                return false             // tap on the focused item → pass through
+            }
+        }
+        chatRecyclerView.addOnItemTouchListener(readerDismissTouchListener!!)
+    }
+
+    private fun removeReaderDismissListener() {
+        readerDismissTouchListener?.let { chatRecyclerView.removeOnItemTouchListener(it) }
+        readerDismissTouchListener = null
+    }
+
+    private fun centerFocusedItem(position: Int) {
+        centerRetryJob?.cancel()
+        centerRetryJob = viewLifecycleOwner.lifecycleScope.launch {
+            // Up to ~10 attempts, 50ms apart = 0.5s max wait
+            repeat(10) {
+                if (tryCenter(position)) return@launch
+                delay(50.milliseconds)
+            }
+            // Final attempt even if layout was slow
+            tryCenter(position)
+        }
+    }
+
+    private fun tryCenter(position: Int): Boolean {
+        if (chatRecyclerView.height == 0 || chatRecyclerView.childCount == 0) return false
+
+        val vh = chatRecyclerView.findViewHolderForAdapterPosition(position)
+
+        if (vh == null) {
+            // Force RecyclerView to lay out the target item so it gets bound
+            layoutManager.scrollToPositionWithOffset(position, 0)
+            return false  // retry loop will call again after the scroll lands
+        }
+
+        val rvH = chatRecyclerView.height
+        val itemH = vh.itemView.height
+        if (itemH == 0) return false
+
+        if (originalRvPaddingTop == -1) {
+            originalRvPaddingTop = chatRecyclerView.paddingTop
+            originalRvPaddingBottom = chatRecyclerView.paddingBottom
+        }
+
+        val pad = if (itemH >= rvH) 0 else (rvH - itemH) / 2
+
+        chatRecyclerView.clipToPadding = false
+        chatRecyclerView.setPadding(0, pad, 0, pad)
+        layoutManager.scrollToPositionWithOffset(position, 0)
+        return true
+    }
+
+    private fun restoreRecyclerViewPadding() {
+        if (originalRvPaddingTop != -1) {
+            chatRecyclerView.setPadding(0, originalRvPaddingTop, 0, originalRvPaddingBottom)
+        }
+    }
+    private fun applyReadingMode() {
+        chatAdapter.setReaderModeUi(isReadingMode)
+       // readingKeyboardButton.visibility =
+            if (isReadingMode && sharedPreferencesHelper.getPreferFullscreenChat()) View.VISIBLE else View.GONE
+        topBarLayout.visibility = if (isReadingMode) View.GONE else View.VISIBLE
+        chatInputContainer.visibility = if (isReadingMode) View.GONE else View.VISIBLE
+        hideMenu()
+
+        val window = requireActivity().window
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+
+        if (isReadingMode) {
+            // 1. Extend into the display cutout / notch area
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+            // 2. Hide all system bars
+            controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller.hide(WindowInsetsCompat.Type.systemBars())
+        } else {
+            // 1. Restore standard cutout handling
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT
+            }
+            // 2. Restore bars
+            controller.show(WindowInsetsCompat.Type.systemBars())
+            controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_DEFAULT
+        }
+        updateFloatingImmersiveVisibility()
+        chatAdapter.setReaderFocus(readerFocusPosition)
+        if (readerFocusPosition != null) {
+            centerFocusedItem(readerFocusPosition!!)
+            installReaderDismissListener()
+        } else {
+            restoreRecyclerViewPadding()
+            removeReaderDismissListener()
+        }
+
+    }
+    private fun centerFocusedItemold(position: Int) {
+        chatRecyclerView.post {
+            val vh = chatRecyclerView.findViewHolderForAdapterPosition(position)
+            if (vh == null) {
+                // Not bound yet — scroll roughly there and retry once bound
+                layoutManager.scrollToPositionWithOffset(position, 0)
+                chatRecyclerView.post { centerFocusedItem(position) }
+                return@post
+            }
+            val rvH = chatRecyclerView.height
+            val itemH = vh.itemView.height
+            // Fits on screen → center it. Taller than screen → top-aligned,
+            // overflow hangs off the bottom, still scrollable.
+            val offset = if (itemH >= rvH) 0 else (rvH - itemH) / 2
+            layoutManager.scrollToPositionWithOffset(position, offset)
+        }
+    }
+
 
     private fun showWebSearchEngineDialog() {
         val engines = listOf(
@@ -4039,6 +4524,10 @@ $cleanContent
             start()
         }
     private fun updateScrollProgress() {
+        if (!isScrollProgressEnabled) {          // ← respects the setting
+            progressBar.visibility = View.GONE
+            return
+        }
         val offset = chatRecyclerView.computeVerticalScrollOffset()
         val extent = chatRecyclerView.computeVerticalScrollExtent()
         val range = chatRecyclerView.computeVerticalScrollRange() - extent
@@ -4064,7 +4553,7 @@ $cleanContent
             Triple(webSearchButton, topWebSearchButton) {
                 !isLan // Hide web search for local models
             },
-            Triple(streamButton, topStreamButton) { true },
+
             //Triple(convoButton, topConvoButton) { true },
             Triple(toolsButton, topToolsButton) { true },
            // Triple(presetsButton, topPresetsButton) { true },
@@ -4170,6 +4659,12 @@ $cleanContent
         glowAnimator.start()
         fadeAnimator.start()
     }
+    // Fragment-level helper (near your other private funs)
+    private fun truncateForDisplay(s: String, maxChars: Int = 400): String {
+        if (s.length <= maxChars) return s
+        return s.take(maxChars) + "\n…(truncated for display, +${s.length - maxChars} chars)"
+    }
+
     private fun animateBarBackground(view: View, targetColor: Int) {
         // 1. Get the background and .mutate() it
         val bgDrawable = view.background?.mutate() as? android.graphics.drawable.GradientDrawable
@@ -4203,47 +4698,63 @@ $cleanContent
         backcopyButton.visibility = View.VISIBLE
     }
     private fun updateMenuRowVisibilities() {
-        // Grab the rows in order (excluding buttonsRow2 as we discussed)
-        val rows = listOf(
-            view?.findViewById<LinearLayout>(R.id.buttonsRow1),
-            view?.findViewById<LinearLayout>(R.id.buttonsRow3),
-            view?.findViewById<LinearLayout>(R.id.buttonsRowAux)
-        )
+        val root = view ?: return
+        val hasMessages = !viewModel.chatMessages.value.isNullOrEmpty()
 
-        var isFirstVisibleRow = true
+        val row1   = root.findViewById<LinearLayout>(R.id.buttonsRow1)
+        val row3   = root.findViewById<LinearLayout>(R.id.buttonsRow3)
+        val row2   = root.findViewById<LinearLayout>(R.id.buttonsRow2)
 
-        rows.forEach { row ->
-            if (row != null) {
-                var hasVisibleChild = false
-                // Check every child inside this row
-                for (i in 0 until row.childCount) {
-                    if (row.getChildAt(i).isVisible) {
-                        hasVisibleChild = true
-                        break
-                    }
-                }
+        val density = resources.displayMetrics.density
+        val rowGap  = (12 * density).toInt()
+        val btnGap  = (14 * density).toInt()
 
-                if (hasVisibleChild) {
-                    row.visibility = View.VISIBLE
+        // 1) Chat-content gated items — OWNED here, so they can't go stale
+        fullReaderButton.isVisible = hasMessages
+        row2?.isVisible = hasMessages
 
-                    // Dynamically fix the margins!
-                    val params = row.layoutParams as LinearLayout.LayoutParams
-                    val marginDp = if (isFirstVisibleRow) 0 else 12 // 0 for the top row, 12 for the rest
-                    val marginPx = (marginDp * resources.displayMetrics.density).toInt()
+        // 2) Content rows: derive visibility from children (safe for row1/row3/aux only)
+        for (row in listOfNotNull(row1, row3)) {
+            row.isVisible = hasVisibleChild(row)
+        }
 
-                    if (params.topMargin != marginPx) {
-                        params.topMargin = marginPx
-                        row.layoutParams = params
-                    }
+        // 3) Vertical spacing — kills the "0-height VISIBLE row keeps its 12dp margin" ghost
+        var firstSeen = false
+        for (row in listOfNotNull(row1, row3, row2)) {
+            if (!row.isVisible) continue   // GONE rows contribute nothing
+            val lp = row.layoutParams as? LinearLayout.LayoutParams ?: continue
+            val wantTop = if (firstSeen) rowGap else 0
+            if (lp.topMargin != wantTop) {
+                lp.topMargin = wantTop
+                row.layoutParams = lp
+            }
+            firstSeen = true
+            normalizeRowMargins(row, btnGap)
+        }
+    }
 
-                    // We found the first row, so the next ones are no longer first
-                    isFirstVisibleRow = false
-                } else {
-                    row.visibility = View.GONE
-                }
+    private fun hasVisibleChild(row: LinearLayout): Boolean {
+        for (i in 0 until row.childCount) if (row.getChildAt(i).isVisible) return true
+        return false
+    }
+
+    // Gap *between* buttons, never after the last one (keeps wrap_content rows optically centered)
+    private fun normalizeRowMargins(row: LinearLayout, btnGap: Int) {
+        var lastVisible = -1
+        for (i in 0 until row.childCount) if (row.getChildAt(i).isVisible) lastVisible = i
+        for (i in 0 until row.childCount) {
+            val child = row.getChildAt(i)
+            val lp = child.layoutParams as? LinearLayout.LayoutParams ?: continue
+            val want = if (i == lastVisible) 0 else btnGap
+            if (lp.marginEnd != want) {
+                lp.marginEnd = want
+                child.layoutParams = lp
             }
         }
     }
+
+
+
     @SuppressLint("MissingPermission")
     private fun startVoiceRecording() {
         if (ContextCompat.checkSelfPermission(requireContext(), Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -4267,9 +4778,13 @@ $cleanContent
             }
 
             isRecording = true
-            speechButton.setIconResource(R.drawable.ic_stop_circle) // Red mic or recording indicator
-            speechButton.isSelected = true
-            Toast.makeText(requireContext(), "Recording...", Toast.LENGTH_SHORT).show()
+            recordStartMs = System.currentTimeMillis()   // ← ADD THIS
+            if (!isPttMode()) {
+                speechButton.setIconResource(R.drawable.ic_stop_circle)
+                speechButton.isSelected = true
+            }
+
+           // Toast.makeText(requireContext(), "Recording...", Toast.LENGTH_SHORT).show()
         } catch (e: Exception) {
             //Log.e("ChatFragment", "Failed to start recording", e)
             Toast.makeText(requireContext(), "Recording failed: ${e.message}", Toast.LENGTH_SHORT).show()
@@ -4278,41 +4793,453 @@ $cleanContent
         }
     }
 
-    private fun stopVoiceRecording() {
-        try {
-            mediaRecorder?.apply {
-                stop()
-                release()
-            }
-            mediaRecorder = null
-            isRecording = false
-            speechButton.setIconResource(R.drawable.ic_mic) // Original mic icon
-            speechButton.isSelected = false
 
-            voiceRecordFile?.let { file ->
-                if (file.exists() && file.length() > 0) {
-                    processVoiceRecording(file)
-                } else {
-                    Toast.makeText(requireContext(), "Recording was empty", Toast.LENGTH_SHORT).show()
-                    file.delete()
-                }
+
+// Make sure to set: recordStartMs = System.currentTimeMillis() inside startVoiceRecording()!
+
+    private fun stopVoiceRecording() {
+        val duration = System.currentTimeMillis() - recordStartMs
+        val recorder = mediaRecorder
+
+        // Clear references immediately
+        mediaRecorder = null
+        isRecording = false
+
+        var stopSuccessful = true
+
+        // 1. Safely stop and release native resources
+        try {
+            if (duration >= 400) { // Ignore accidental taps under 400ms
+                recorder?.stop()
+            } else {
+                stopSuccessful = false
             }
         } catch (e: Exception) {
-           // Log.e("ChatFragment", "Failed to stop recording", e)
-            isRecording = false
+           // Log.e("ChatFragment", "Failed to stop MediaRecorder", e)
+            stopSuccessful = false
+        } finally {
+            // ALWAYS release, even if stop() throws an exception
+            try {
+                recorder?.release()
+            } catch (e: Exception) {
+              //  Log.e("ChatFragment", "Failed to release MediaRecorder", e)
+            }
+        }
+
+        // 2. Reset UI
+        if (!isPttMode()) {
             speechButton.setIconResource(R.drawable.ic_mic)
             speechButton.isSelected = false
         }
+
+        // 3. Process or cleanup the recorded file
+        val file = voiceRecordFile
+        voiceRecordFile = null
+
+        if (stopSuccessful && duration >= 400 && file != null && file.exists() && file.length() > 1024) {
+            processVoiceRecording(file)
+        } else {
+            file?.delete()
+            if (duration < 400) {
+                Toast.makeText(requireContext(), "Hold button to speak", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(requireContext(), "Recording failed or was empty", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+    private fun clearStaleViewedImages() {
+        try {
+            requireContext().cacheDir.listFiles { file ->
+                file.name.startsWith("view_") &&
+                        (file.name.endsWith(".png") || file.name.endsWith(".jpg") || file.name.endsWith(".webp"))
+            }?.forEach { file ->
+                file.delete()
+            }
+        } catch (e: Exception) {
+            // Never crash on cache cleanup
+        }
     }
 
+    private fun clearStaleVoiceFiles() {
+        try {
+            requireContext().cacheDir.listFiles { file ->
+                file.name.startsWith("voice_input_") && file.name.endsWith(".opus")
+            }?.forEach { file ->
+                file.delete()
+            }
+        } catch (e: Exception) {
+          //  Log.e("ChatFragment", "Failed to clear stale voice files", e)
+        }
+    }
+    private fun showCopyButton(text: String) {
+        // 1. Kill any pending auto-hide from a PREVIOUS transcription
+        tempCopyHideJob?.cancel()
+        tempCopyHideJob = null
+
+        tempCopyButton.visibility = View.VISIBLE
+
+        tempCopyButton.setOnClickListener {
+            val clipboard = requireContext().getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            val clip = ClipData.newPlainText("Transcribed Text", text)
+            clipboard.setPrimaryClip(clip)
+
+            // User acted → cancel timer + hide now
+            tempCopyHideJob?.cancel()
+            tempCopyHideJob = null
+            tempCopyButton.visibility = View.GONE
+        }
+
+        tempCopyButton.setOnLongClickListener {
+            val clipboard = requireContext().getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            val clip = ClipData.newPlainText("Transcribed Text", text)
+            clipboard.setPrimaryClip(clip)
+
+            chatEditText.text.clear()
+
+            tempCopyHideJob?.cancel()
+            tempCopyHideJob = null
+            tempCopyButton.visibility = View.GONE
+            true
+        }
+
+        // 2. Start a FRESH timer for THIS transcription only
+        tempCopyHideJob = viewLifecycleOwner.lifecycleScope.launch {
+            delay(6000.milliseconds)
+            tempCopyButton.visibility = View.GONE
+            tempCopyHideJob = null
+        }
+    }
+    private fun hideTempCopyButton() {
+        tempCopyHideJob?.cancel()
+        tempCopyHideJob = null
+        tempCopyButton.visibility = View.GONE
+    }
+
+    private fun showImageGenOptionsDialog(model: String, caps: ChatViewModel.ImageGenCapabilities) {
+        if (caps.aspectRatios.isEmpty() && caps.resolutions.isEmpty() &&
+            caps.qualities.isEmpty() && caps.outputFormats.isEmpty()) {
+            Toast.makeText(requireContext(), "This model has no configurable image options.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        showImageAspectRatioDialog(model, caps)
+    }
+
+    private fun showImageAspectRatioDialog(model: String, caps: ChatViewModel.ImageGenCapabilities) {
+        if (caps.aspectRatios.isEmpty()) {
+            showImageResolutionDialog(model, caps)
+            return
+        }
+
+        // "Default" first = omit the field from the request (provider default applies)
+        val options = listOf("Default") + caps.aspectRatios
+        val current = sharedPreferencesHelper.getOpenRouterImageAspectRatio(model)
+        var selected = current
+
+        MaterialAlertDialogBuilder(requireContext(),
+            com.google.android.material.R.style.ThemeOverlay_Material3_MaterialAlertDialog_Centered
+        )
+            .setTitle("Aspect Ratio")
+            .setSingleChoiceItems(
+                options.toTypedArray(),
+                options.indexOf(current).takeIf { it >= 0 } ?: 0
+            ) { _, which ->
+                selected = if (which == 0) null else options[which]
+            }
+            .setPositiveButton("Next") { _, _ ->
+                sharedPreferencesHelper.saveOpenRouterImageAspectRatio(model, selected)
+                showImageResolutionDialog(model, caps)
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showImageResolutionDialog(model: String, caps: ChatViewModel.ImageGenCapabilities) {
+        if (caps.resolutions.isEmpty()) {
+            showImageQualityDialog(model, caps)
+            return
+        }
+
+        val options = listOf("Default") + caps.resolutions
+        val current = sharedPreferencesHelper.getOpenRouterImageResolution(model)
+        var selected = current
+
+        MaterialAlertDialogBuilder(requireContext(),
+            com.google.android.material.R.style.ThemeOverlay_Material3_MaterialAlertDialog_Centered
+        )
+            .setTitle("Resolution")
+            .setSingleChoiceItems(
+                options.toTypedArray(),
+                options.indexOf(current).takeIf { it >= 0 } ?: 0
+            ) { _, which ->
+                selected = if (which == 0) null else options[which]
+            }
+            .setPositiveButton("Next") { _, _ ->
+                sharedPreferencesHelper.saveOpenRouterImageResolution(model, selected)
+                showImageQualityDialog(model, caps)
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showImageQualityDialog(model: String, caps: ChatViewModel.ImageGenCapabilities) {
+        if (caps.qualities.isEmpty()) {
+            showImageOutputFormatDialog(model, caps)
+            return
+        }
+
+        val options = listOf("Default") + caps.qualities
+        val current = sharedPreferencesHelper.getOpenRouterImageQuality(model)
+        var selected = current
+
+        MaterialAlertDialogBuilder(requireContext(),
+            com.google.android.material.R.style.ThemeOverlay_Material3_MaterialAlertDialog_Centered
+        )
+            .setTitle("Quality")
+            .setSingleChoiceItems(
+                options.toTypedArray(),
+                options.indexOf(current).takeIf { it >= 0 } ?: 0
+            ) { _, which ->
+                selected = if (which == 0) null else options[which]
+            }
+            .setPositiveButton("Next") { _, _ ->
+                sharedPreferencesHelper.saveOpenRouterImageQuality(model, selected)
+                showImageOutputFormatDialog(model, caps)
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+    // Mirrors the adapter's substitution exactly: only "pure" tool-call
+// bubbles (blank text + toolCalls) render as "🔧 Tool Used: ..."
+    private fun isToolCallBubble(m: FlexibleMessage): Boolean =
+        m.role == "assistant" &&
+                !m.toolCalls.isNullOrEmpty() &&
+                viewModel.getMessageText(m.content).isBlank()
+
+    // Focusable = real assistant text, not a placeholder, not a pure tool call
+    private fun isFocusableAiMessage(m: FlexibleMessage): Boolean =
+        m.role == "assistant" &&
+                viewModel.getMessageText(m.content) != "working..." &&
+                !isToolCallBubble(m)
+
+    private fun findNearestAiBubble(fromExclusive: Int, forward: Boolean): Int? {
+        val messages = viewModel.chatMessages.value ?: return null
+        var i = if (forward) fromExclusive + 1 else fromExclusive - 1
+        while (i in messages.indices) {
+            if (isFocusableAiMessage(messages[i])) return i
+            i = if (forward) i + 1 else i - 1
+        }
+        return null
+    }
+
+    private fun stepReaderFocus(forward: Boolean) {
+        val current = readerFocusPosition ?: return
+        val next = findNearestAiBubble(current, forward) ?: return
+        readerFocusPosition = next
+        chatAdapter.setReaderFocus(next)
+        centerFocusedItem(next)
+    }
+
+    private fun jumpReaderFocus(toEnd: Boolean) {
+        val messages = viewModel.chatMessages.value ?: return
+        val indices = messages.indices.filter { isFocusableAiMessage(messages[it]) }
+        if (indices.isEmpty()) return
+        val target = if (toEnd) indices.last() else indices.first()
+        readerFocusPosition = target
+        chatAdapter.setReaderFocus(target)
+        centerFocusedItem(target)
+    }
+
+
+
+
+    private fun showImageOutputFormatDialog(model: String, caps: ChatViewModel.ImageGenCapabilities) {
+        if (caps.outputFormats.isEmpty()) return
+
+        val options = listOf("Default") + caps.outputFormats
+        val current = sharedPreferencesHelper.getOpenRouterImageOutputFormat(model)
+        var selected = current
+
+        MaterialAlertDialogBuilder(requireContext(),
+            com.google.android.material.R.style.ThemeOverlay_Material3_MaterialAlertDialog_Centered
+        )
+            .setTitle("Output Format")
+            .setSingleChoiceItems(
+                options.toTypedArray(),
+                options.indexOf(current).takeIf { it >= 0 } ?: 0
+            ) { _, which ->
+                selected = if (which == 0) null else options[which]
+            }
+            .setPositiveButton("Save") { _, _ ->
+                sharedPreferencesHelper.saveOpenRouterImageOutputFormat(model, selected)
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+    private fun showFontSizeControls() {
+        hideMenu()
+        fontSizeControlsContainer.visibility = View.VISIBLE
+    }
+    private fun showFontPickerDialog() {
+        hideMenu()
+
+        // Define font options (display name, font res ID or null for system default, style res ID)
+        val fontOptions = listOf(
+            Triple("System Default", null, R.style.Theme_Oxproxion),
+            Triple("Alan Sans Regular", R.font.alansans_regular, R.style.Font_AlanSansRegular),
+            Triple("Atkinson Mono", R.font.atkinsonhyperlegiblemono_regular, R.style.Font_AtkinsonhyperlegiblemonoRegular),
+            Triple("Atkinson Next", R.font.atkinsonhyperlegiblenext_regular, R.style.Font_AtkinsonhyperlegiblenextRegular),
+            Triple("Alexandria Regular", R.font.alexandria_regular, R.style.Font_AlexandriaRegular),
+            Triple("Arone Sans Regular", R.font.aronesans_regular, R.style.Font_AroneSansRegular),
+            Triple("Funnel Display Regular", R.font.funneldisplay_regular, R.style.Font_FunnelDisplayRegular),
+            Triple("Geologica Light", R.font.geologica_light, R.style.Font_GeologicaLight),
+            Triple("Google Sans Flex Regular", R.font.googlesansflex_regular, R.style.Font_GoogleSansFlexRegular),
+            Triple("Instrument Sans Regular", R.font.instrumentsans_regular, R.style.Font_InstrumentSansRegular),
+            Triple("Lexend Regular", R.font.lexend_regular, R.style.Font_LexendRegular),
+            Triple("Merriweather 24pt Regular", R.font.merriweather_24pt_regular, R.style.Font_Merriweather24ptRegular),
+            Triple("Merriweather Sans Light", R.font.merriweathersans_light, R.style.Font_MerriweathersansLight),
+            Triple("M Plus 2 Regular", R.font.mplus2_regular, R.style.Font_MPlus2Regular),
+            Triple("Nokora Regular", R.font.nokora_regular, R.style.Font_NokoraRegular),
+            Triple("Noto Sans Regular", R.font.notosans_regular, R.style.Font_NotoSansRegular),
+            Triple("Noto Serif", R.font.notoserif_regular, R.style.Font_NotoSerifRegular),
+            Triple("Open Sans Regular", R.font.opensans_regular, R.style.Font_OpenSansRegular),
+            Triple("Outfit Regular", R.font.outfit_regular, R.style.Font_OutfitRegular),
+            Triple("Poppins Regular", R.font.poppins_regular, R.style.Font_PoppinsRegular),
+            Triple("Readex Pro Regular", R.font.readexpro_regular, R.style.Font_ReadexProRegular),
+            Triple("Roboto Regular", R.font.roboto_regular, R.style.Font_RobotoRegular),
+            Triple("Roboto Serif Regular", R.font.robotoserif_regular, R.style.Font_RobotoSerifRegular),
+            Triple("Source Serif 4 Regular", R.font.sourceserif4_regular, R.style.Font_SourceSerif4Regular),
+            Triple("Tasa Orbiter Regular", R.font.tasaorbiter_regular, R.style.Font_TasaOrbiterRegular),
+            Triple("Ubuntu Sans Regular", R.font.ubuntusans_regular, R.style.Font_UbuntuSansRegular),
+            Triple("Vend Sans Regular", R.font.vendsans_regular, R.style.Font_VendSansRegular)
+        )
+
+        // Helper function: Maps fontResId to its string name (or "system_default" for null)
+        fun getFontNameFromRes(fontResId: Int?): String = when (fontResId) {
+            null -> "system_default"
+            R.font.alansans_regular -> "alansans_regular"
+            R.font.atkinsonhyperlegiblemono_regular -> "atkinsonhyperlegiblemono_regular"
+            R.font.atkinsonhyperlegiblenext_regular -> "atkinsonhyperlegiblenext_regular"
+            R.font.alexandria_regular -> "alexandria_regular"
+            R.font.notoserif_regular -> "notoserif_regular"
+            R.font.aronesans_regular -> "aronesans_regular"
+            R.font.funneldisplay_regular -> "funneldisplay_regular"
+            R.font.geologica_light -> "geologica_light"
+            R.font.googlesansflex_regular -> "googlesansflex_regular"
+            R.font.instrumentsans_regular -> "instrumentsans_regular"
+            R.font.lexend_regular -> "lexend_regular"
+            R.font.merriweather_24pt_regular -> "merriweather_24pt_regular"
+            R.font.merriweathersans_light -> "merriweathersans_light"
+            R.font.mplus2_regular -> "mplus2_regular"
+            R.font.nokora_regular -> "nokora_regular"
+            R.font.notosans_regular -> "notosans_regular"
+            R.font.opensans_regular -> "opensans_regular"
+            R.font.outfit_regular -> "outfit_regular"
+            R.font.poppins_regular -> "poppins_regular"
+            R.font.readexpro_regular -> "readexpro_regular"
+            R.font.roboto_regular -> "roboto_regular"
+            R.font.robotoserif_regular -> "robotoserif_regular"
+            R.font.sourceserif4_regular -> "sourceserif4_regular"
+            R.font.tasaorbiter_regular -> "tasaorbiter_regular"
+            R.font.ubuntusans_regular -> "ubuntusans_regular"
+            R.font.vendsans_regular -> "vendsans_regular"
+            else -> "geologica_light"  // Fallback
+        }
+
+        // Create the dialog first (to make it accessible in the adapter)
+        val dialog = MaterialAlertDialogBuilder(requireContext(), com.google.android.material.R.style.ThemeOverlay_Material3_MaterialAlertDialog_Centered)
+            .setTitle("Select Font")
+            .setNegativeButton("Cancel", null)
+            .create()
+
+        // Create a RecyclerView adapter for font previews
+        val adapter = object : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
+            override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RecyclerView.ViewHolder {
+                val textView = TextView(parent.context).apply {
+                    layoutParams = ViewGroup.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    )
+                    setPadding(32, 16, 32, 16)  // Padding for touch targets
+                    textSize = 18f
+                    gravity = Gravity.CENTER
+                    isClickable = true
+                }
+                return object : RecyclerView.ViewHolder(textView) {}
+            }
+
+            override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
+                val (displayName, fontResId, styleResId) = fontOptions[position]
+                val textView = holder.itemView as TextView
+                textView.text = displayName
+                // Apply the font for preview (use system default if fontResId is null)
+                textView.typeface = if (fontResId != null) {
+                    try {
+                        ResourcesCompat.getFont(textView.context, fontResId)
+                    } catch (e: Exception) {
+                        ResourcesCompat.getFont(textView.context, R.font.geologica_light)  // Fallback
+                    }
+                } else {
+                    Typeface.DEFAULT  // System default font
+                }
+
+                // Highlight current font in #a0610a (using helper for isSelected)
+                val currentFont = sharedPreferencesHelper.getSelectedFont()
+                val fontName = getFontNameFromRes(fontResId)
+                val isSelected = fontName == currentFont
+                if (isSelected) {
+                    textView.setTextColor("#a0610a".toColorInt())  // High contrast for readability
+                } else {
+                    textView.setTextColor(Color.WHITE)  // Default text color
+                }
+
+                // On tap: Save, apply, dismiss (using helper for fontName)
+                textView.setOnClickListener {
+                    val fontName = getFontNameFromRes(fontResId)
+                    sharedPreferencesHelper.saveSelectedFont(fontName)
+
+                    // Manual font update for static views (e.g., chatEditText)
+                    val newTypeface = if (fontResId != null) {
+                        try {
+                            ResourcesCompat.getFont(requireContext(), fontResId)
+                        } catch (e: Exception) {
+                            ResourcesCompat.getFont(requireContext(), R.font.geologica_light)
+                        }
+                    } else {
+                        Typeface.DEFAULT  // System default
+                    }
+                    // Apply to your static TextViews (add more as needed)
+                    chatEditText.typeface = newTypeface
+                    modelNameTextView.typeface = newTypeface
+                    chatAdapter.updateFont(newTypeface)
+
+                    dialog.dismiss()
+                }
+            }
+
+            override fun getItemCount() = fontOptions.size
+        }
+
+        // Set up RecyclerView and show dialog
+        val recyclerView = RecyclerView(requireContext()).apply {
+            layoutManager = LinearLayoutManager(requireContext())
+            this.adapter = adapter
+        }
+        dialog.window?.setDimAmount(0.8f)
+
+        dialog.setView(recyclerView)
+        dialog.show()
+
+        // Force underline the title after showing
+        val titleView = dialog.findViewById<TextView>(androidx.appcompat.R.id.alertTitle)
+        titleView?.paintFlags = titleView.paintFlags or Paint.UNDERLINE_TEXT_FLAG
+    }
     private fun processVoiceRecording(file: File) {
         lifecycleScope.launch {
             try {
                 val audioBytes = withContext(Dispatchers.IO) {
                     file.readBytes()
                 }
-
-                if(!fromWater) {
+                if (!fromWater) {
                     Toast.makeText(requireContext(), "Transcribing...", Toast.LENGTH_SHORT).show()
                 }
                 val transcribedText = viewModel.transcribeAudioForInput(
@@ -4322,26 +5249,39 @@ $cleanContent
                 )
 
                 if (!transcribedText.isNullOrBlank()) {
-                    if(fromWater){
-                        val clipboard = requireContext().getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        val clip = ClipData.newPlainText("Transcribed Text", transcribedText)
-                        clipboard.setPrimaryClip(clip)}
+                    /* if (fromWater) {
+                         val clipboard = requireContext().getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                         val clip = ClipData.newPlainText("Transcribed Text", transcribedText)
+                         clipboard.setPrimaryClip(clip)
+                     }*/
                     chatEditText.setText(transcribedText)
                     chatEditText.setSelection(transcribedText.length)
-                    // Toast.makeText(requireContext(), "Transcription complete", Toast.LENGTH_SHORT).show()
+                    if (fromPtt) {
+                        hideTempCopyButton()
+                        sendChatButton.performClick()   // ← PTT: transcribe then auto-send
+                    } else {
+                        showCopyButton(transcribedText)
+                    }
                 } else {
                     Toast.makeText(requireContext(), "Transcription failed", Toast.LENGTH_SHORT).show()
                 }
             } catch (e: Exception) {
-              //  Log.e("ChatFragment", "Voice processing error", e)
+                withContext(Dispatchers.Main) {
+                    chatEditText.setText("Error: ${e.message}")
+                }
                 Toast.makeText(requireContext(), "Error: ${e.message}", Toast.LENGTH_SHORT).show()
             } finally {
-                file.delete()
+                // Guarantee file cleanup and state reset
+                if (file.exists()) {
+                    file.delete()
+                }
                 voiceRecordFile = null
                 fromWater = false
+                fromPtt = false
             }
         }
     }
+
     private fun substituteVariables(input: String): String {
         if (!input.contains("{{ox")) return input  // 🔥 EARLY EXIT: Instant if no vars (99% cases)
 
@@ -4508,6 +5448,151 @@ $cleanContent
             loadDataWithBaseURL(null, fullHtml, "text/html", "UTF-8", null)
         }
     }
+    private fun liftHeaderAboveDim() {
+        val root = view as? FrameLayout ?: return
+        if (headerContainer.parent === root) return
+        (headerContainer.parent as? ViewGroup)?.removeView(headerContainer)
+        root.addView(headerContainer, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.CENTER
+        ))
+        headerContainer.elevation = 10f   // above the dim overlay (9f)
+    }
+
+    private fun returnHeaderToChatFrame() {
+        val frame = chatFrameView as? FrameLayout ?: return
+        if (headerContainer.parent === frame) return
+        (headerContainer.parent as? ViewGroup)?.removeView(headerContainer)
+        frame.addView(headerContainer, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.CENTER
+        ))
+        headerContainer.elevation = 0f
+    }
+
+    private fun isTouchInside(v: View, x: Float, y: Float): Boolean {
+        val loc = IntArray(2)
+        v.getLocationOnScreen(loc)
+        return x >= loc[0] && x <= loc[0] + v.width &&
+                y >= loc[1] && y <= loc[1] + v.height
+    }
+    // AMOLED: outline all header buttons; otherwise only the chat-memory button
+    private fun applyHeaderButtonStrokes(amoled: Boolean) {
+        val chestnut = ContextCompat.getColor(requireContext(), R.color.chestnut)
+        val strokePx = (1 * resources.displayMetrics.density).toInt()  // 1dp
+
+        fun walk(view: View) {
+            when (view) {
+                is MaterialButton -> {
+                    if (amoled || view === chatMemoryMenuButton) {
+                        view.strokeColor = ColorStateList.valueOf(chestnut)
+                        view.strokeWidth = strokePx
+                    } else {
+                        view.strokeWidth = 0
+                    }
+                }
+                is ViewGroup -> {
+                    for (i in 0 until view.childCount) walk(view.getChildAt(i))
+                }
+            }
+        }
+        walk(headerContainer)
+    }
+    private fun buildMarkwon(): Markwon {
+
+        val prism4j = Prism4j(ExampleGrammarLocator())
+        val theme = Prism4jThemeDarkula.create()
+        val syntaxHighlightPlugin = SyntaxHighlightPlugin.create(prism4j, theme)
+        val aiBubble = sharedPreferencesHelper.getAiBubbleColor(requireContext())
+            ?: if (sharedPreferencesHelper.isNightMode(requireContext())) 0xFF2C2C2C.toInt()
+            else 0xFFFFFFFF.toInt()
+        val darkBubble = luminance(aiBubble) < 128
+
+        val codeBg = if (darkBubble) 0xFF22272E.toInt()      // your rgb(34,39,46)
+        else Color.argb(128, 0, 0, 0)           // current day behavior
+        val quoteColor = if (darkBubble) 0xFF22272E.toInt()
+        else Color.BLACK
+// ✅ CRITICAL: Custom table theme FIRST
+        val customTableTheme = TableTheme.buildWithDefaults(requireContext())
+            .tableBorderColor(Color.LTGRAY)
+            .tableBorderWidth(2)
+            .tableCellPadding(8)  // Increased for better readability
+            .tableHeaderRowBackgroundColor("#121314".toColorInt())
+            .build()
+        return Markwon.builder(requireContext())
+            .usePlugin(TablePlugin.create(customTableTheme))
+            .usePlugin(HtmlPlugin.create())
+            .usePlugin(LinkifyPlugin.create(Linkify.WEB_URLS or Linkify.EMAIL_ADDRESSES))
+            .usePlugin(StrikethroughPlugin.create())
+            .usePlugin(TaskListPlugin.create(
+                "#007541".toColorInt(),
+                "#007541".toColorInt(),
+                "#F8F8F8".toColorInt()
+            ))
+            .usePlugin(syntaxHighlightPlugin)
+            // ✅ Images AFTER table/syntax
+            .usePlugin(CoilImagesPlugin.create(requireContext()))
+            //.usePlugin(MovementMethodPlugin.create())
+            .usePlugin(MovementMethodPlugin.create(LinkMovementMethod.getInstance()))
+            .usePlugin(object : AbstractMarkwonPlugin() {
+                override fun configureConfiguration(builder: MarkwonConfiguration.Builder) {
+                    builder.linkResolver(LinkResolverDef())
+                }
+            })
+            .usePlugin(object : AbstractMarkwonPlugin() {
+                override fun configureTheme(builder: MarkwonTheme.Builder) {
+                    builder
+                        .codeTextColor(Color.LTGRAY)
+                        .codeBackgroundColor(codeBg)
+                        .codeBlockBackgroundColor(codeBg)
+                        .blockQuoteColor(quoteColor)
+                        .isLinkUnderlined(true)
+                }
+            })
+            .usePlugin(SoftBreakAddsNewLinePlugin.create())
+            .usePlugin(SimpleExtPlugin.create { plugin ->
+                plugin.addExtension(2, '=') { _, _ ->
+                    val typedValue = TypedValue()
+                    requireContext().theme.resolveAttribute(
+                        android.R.attr.textColorHighlight, typedValue, true
+                    )
+                    BackgroundColorSpan(typedValue.data)
+                }
+            })
+            .build()
+    }
+    private fun maybeShowLanTlsMigrationNotice() {
+        // One-time notice for the v3.0 TLS change: https endpoint + insecure toggle off
+        val endpoint = sharedPreferencesHelper.getLanEndpoint()?.trim() ?: return
+        if (!endpoint.startsWith("https://", ignoreCase = true)) return
+        if (sharedPreferencesHelper.getAllowInsecureLanTls()) return
+        if (sharedPreferencesHelper.isLanTlsNoticeShown()) return
+
+        sharedPreferencesHelper.saveLanTlsNoticeShown(true)
+
+        MaterialAlertDialogBuilder(requireContext())
+            .setTitle("LAN security change")
+            .setMessage(
+                "For better security, this version now validates HTTPS certificates when " +
+                        "connecting to your LAN server.\n\n" +
+                        "Your endpoint ($endpoint) uses HTTPS. If your server has a valid " +
+                        "certificate, nothing changes. If it uses a self-signed certificate " +
+                        "(typical for home servers), connections will fail until you enable " +
+                        "\"Allow Insecure LAN Certificates\" in LAN settings."
+            )
+            .setPositiveButton("Open LAN Settings") { _, _ ->
+                parentFragmentManager.beginTransaction()
+                    .hide(this)
+                    .add(R.id.fragment_container, LanSettingsFragment())
+                    .addToBackStack(null)
+                    .commit()
+            }
+            .setNegativeButton("Later", null)
+            .show()
+    }
+
     private fun hasFolderPermission(): Boolean {
         val uriString = sharedPreferencesHelper.getSafFolderUri() ?: return false
 

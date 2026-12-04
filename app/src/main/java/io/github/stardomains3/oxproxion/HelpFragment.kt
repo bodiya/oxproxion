@@ -75,7 +75,8 @@ class HelpFragment : Fragment(R.layout.fragment_help) {
             "ic_copi" to R.drawable.ic_copi,
             "ic_markdown" to R.drawable.ic_markdown,
             "ic_html" to R.drawable.ic_html,
-            "ic_epub" to R.drawable.ic_epub,
+             "ic_reader" to R.drawable.ic_imm,
+             "ic_epub" to R.drawable.ic_epub,
             "ic_print" to R.drawable.ic_print,
             "ic_pdfnew" to R.drawable.ic_pdfnew,
             "ic_stream" to R.drawable.ic_stream,
@@ -243,6 +244,7 @@ class HelpFragment : Fragment(R.layout.fragment_help) {
             *   **Speak AI Response**: Tap the **speaker icon** to speak out loud the AI's response(Up to 3900 characters.) Will not display if your device's text-to-speech engine isn't available. Long-press to save an audio wav file of the AI's response to your downloads folder. (Made on device using Android tools. Generation usually done in seconds.)
             *   **Export Response**: Tap the **export icon** to open a menu of export options for just that response: save as PDF, Markdown (.md), Text (.txt), PNG, JPG, WebP, view as HTML (easier reading of code blocks, one-tap copy, print option), save as HTML, or save as a file with a custom name and extension. Files are saved in your device's Downloads folder. If the response contains HTML code blocks, a **Preview HTML code block** option also appears — it renders the code the model wrote as an actual web page (with save and print options); if there are several blocks, you pick which one to preview. Separate CSS and JavaScript code blocks from the same response are automatically inlined into the previewed page, so answers split into html/css/js blocks work as one page.
             *   **Response Info**: Tap the **info icon** on a response to see which model generated it, the provider it was routed to, token counts (prompt, completion, reasoning), the request cost, the running cost of the conversation, and generation time. Cost and provider details are reported for OpenRouter models; LAN responses show what the local server reports.
+            *   **Reading Mode** {{ic_reader}} : Tap the **reader icon** on any message to enter Reading Mode. This hides the top bar, input box, and status bar for a clutter-free, fullscreen reading experience. Tap the system back button/gesture twice to exit Reading Mode and return everything to normal.
             *   **Edit User Message**: Tap the **edit icon** on a user message to load its text into the input box for editing. Caution: this removes the message and all subsequent messages from the history.
             *   **Resend User Message**: Tap the **resend icon** on a user message to resend the prompt and generate a new response. Caution: this removes all messages after it while keeping the original prompt.
 
@@ -265,7 +267,7 @@ class HelpFragment : Fragment(R.layout.fragment_help) {
             ##  Menu
 
             Tap the **menu button** {{ic_menudot}} (the one on the lower left with nine dots) to show or hide the main menu. The menu will also hide if you tap outside of it.
-            If your prompt is filled with spelling/grammar errors you can long-press the menu button to send the prompt to model "google/gemma-4-26b-a4b-it" to fix it and it will automatically correct the prompt in the prompt box.
+            Long-press the menu button to run a grammar and spelling correction on your prompt. This will use your current active LAN model (or "google/gemma-4-26b-a4b-it" via OpenRouter) to automatically fix your text in the input box.
 
             ### Contextual Buttons (Enabled during a chat)
             *   **Copy Chat** {{ic_copi}} : Copies the full conversation to your clipboard. Long Press to copy Markdown RAW.
@@ -293,6 +295,7 @@ class HelpFragment : Fragment(R.layout.fragment_help) {
             ### Settings Screen
             *   **Extended Dock** {{ic_extend}} : Toggles extended dock on or off. If on, an extra row is added to the bottom dock.
             *   **Scroll Progress Indicator** : It gives you an indication where you are in the chat.
+            *   **Prefer Fullscreen Chat** : Enter Reader mode automatically when sending a message.
             *   **Scroll Buttons on screen** {{ic_scrollers}} : If toggled on, shows up and down buttons to scroll on the chat screen. Tap them to go to top or bottom of chat respectively. Long-press them to scroll one screen's length in respective direction.
             *   **Volume Keys Scroll to Top/Bottom** : On the main chat screen, if this setting is enabled, single click of volume button up/down takes you one page up/down respectively. Long-click of volume button up/down takes you to chat very top/bottom respectively. If no messages are present it will work as a normal volume key.  
             *   **Presets Button on chat screen** {{ic_presets}} : Option to have Preset button in menu or on chat screen. Presets enable the user to have pre-selected settings applied to the app: model, system message, reasoning on/off, streaming on/off, and conversation mode on/off, with one tap. These are also exposed as a share target, "Presets", when sharing text to the app; thus making functions like summarization, spelling correction, audio reply, etc with different models/combos fast and easy. Note: because the user can change the model and system message outside the preset, if they are to do that, it will invalidate the preset(it won't apply) and will require the user to edit/save the preset again with the current desired model/system message for it to work.
@@ -302,14 +305,24 @@ class HelpFragment : Fragment(R.layout.fragment_help) {
             *   **Auto-disable Web Search**: Prevents the web search from auto turning off after each use.
             *   **LAN Button** {{ic_lan}} : Opens the LAN dialog where you can choose your LAN model provider and enter its endpoint.
             *   **Prompt Library Button** {{ic_prompts}}: Opens the Prompt Library Screen
-            *   **Max Tokens Button** {{ic_ruler}} : Opens a dialog to set your Max Tokens value. Max Tokens limit the length of the AI's response. A higher number allows longer replies but may increase costs. Default is 12000.
+            *   **Inference Parameters** : Opens a screen to fine-tune model generation settings (Temperature, Top P, Top K, etc.).
             *   **API Key Button** {{ic_key}} : Opens a dialog to enter your OpenRouter API key.
-             *  **Chat Memory : Allows the user to control context by limiting the amount of past messages sent in chat.
+            *   **Chat Memory : Allows the user to control context by limiting the amount of past messages sent in chat.
             *   **Brave Search API Key Button** {{ic_key}} : Opens a dialog to enter your Brave Search API key. The option for the tool will appear when long-pressing tools button. Allows for local or cloud models to have Brave search results injected into context.
             *   **OpenRouter Transforms** : To help with prompts that exceed the maximum context size of a model, OpenRouter supports a custom parameter called transforms. https://openrouter.ai/docs/guides/features/message-transforms
             *   **Extended Top Bar** : Allows the reasoning, web search, streaming, tools, presets, and setting buttons to be on chat screen all the time below the top bar for convenient access. Also includes a Home button to bring to Android Home screen.
             *   **Auto Back after receiving a Share** : If on, when you share text to a share target of the app, it will automatically take you back to the app you shared it from.
             *   **Copy Button on Notification** : If on it will replace the standard button with a Copy button on the notification which will copy the last AI response and dismiss the notification.
+            
+            ### Inference Parameters
+            Fine-tune the model's response behavior:
+            * **Max Tokens**: Limits the length of the AI's response. You can toggle this off to omit the limit entirely.
+            * **Temperature**: Controls randomness. Lower values are more deterministic/focused; higher values are more creative/diverse.
+            * **Top P**: Nucleus sampling; filters tokens based on cumulative probability.
+            * **Top K**: Limits the model to the top K most likely tokens.
+            * **Min P**: Filters tokens based on a probability threshold relative to the top token.
+            * **Repetition Penalty**: Reduces the likelihood of the model repeating the same words or phrases.
+            * **Presence Penalty**: Encourages the model to introduce new topics.
             
             ---
 
@@ -347,6 +360,7 @@ class HelpFragment : Fragment(R.layout.fragment_help) {
             *   **Hold and Drag** to reorder.
             *   **Manage**: Tap the edit button on a message to **Edit** or **Delete** it.
             *   **Import/Export**: Use the menu bar icons to manage your System Messages.
+            *   **Blank System Prompts**: Create a system message with an empty prompt to use the model's default behavior (helpful for models without system prompt support, like Gemma 3, or custom Ollama templates).
             
              ### "Prompt Library" Screen
             *  **Access**: Long-press the Presets button.

@@ -3,6 +3,7 @@ package io.github.stardomains3.oxproxion
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
 import android.view.KeyEvent
@@ -11,51 +12,121 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.app.AppCompatDelegate
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_STRONG
 import androidx.biometric.BiometricPrompt
-import androidx.core.content.ContextCompat
-import java.util.concurrent.Executor
 
 class MainActivity : AppCompatActivity() {
 
+    companion object {
+        private const val STATE_BIOMETRIC_UNLOCKED = "state_biometric_unlocked"
+        private const val STATE_AWAITING_BIOMETRIC_AUTH = "state_awaiting_biometric_auth"
+    }
+
+    private val prefs by lazy { SharedPreferencesHelper(this) }
     private val requestPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { /* no-op */ }
 
-    private lateinit var biometricExecutor: Executor
     private lateinit var biometricPrompt: BiometricPrompt
-    private lateinit var promptInfo: BiometricPrompt.PromptInfo
+    private var isBiometricUnlocked = false
+    private var awaitingBiometricAuth = false
+
+    override fun onStart() {
+        super.onStart()
+        if (!awaitingBiometricAuth && (!prefs.getBiometricEnabled() || isBiometricUnlocked)) {
+            ensureServiceRunning()
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(STATE_BIOMETRIC_UNLOCKED, isBiometricUnlocked)
+        outState.putBoolean(STATE_AWAITING_BIOMETRIC_AUTH, awaitingBiometricAuth)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        /* ------------------------------------------------------ */
+        /* 0. Night mode setup — MUST run before super.onCreate() */
+        /* ------------------------------------------------------ */
+        val savedTheme = prefs.getThemeMode()
+
+        val nightMode = when (savedTheme) {
+            SharedPreferencesHelper.THEME_LIGHT ->
+                AppCompatDelegate.MODE_NIGHT_NO
+
+            SharedPreferencesHelper.THEME_DARK ->
+                AppCompatDelegate.MODE_NIGHT_YES
+
+            else ->
+                AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM
+        }
+
+        AppCompatDelegate.setDefaultNightMode(nightMode)
+
         super.onCreate(savedInstanceState)
 
-        /* ------------------------------------------------------ */
-        /* 1.  Cold-start gate:  finish() if auth fails / none    */
-        /* ------------------------------------------------------ */
+        // Apply AMOLED overlay AFTER AppCompat finishes its night-mode theme pass,
+        // and BEFORE setContentView() / fragment view inflation.
+        val isDark = when (savedTheme) {
+            SharedPreferencesHelper.THEME_DARK -> true
+            SharedPreferencesHelper.THEME_LIGHT -> false
+            else -> {
+                (resources.configuration.uiMode and
+                        Configuration.UI_MODE_NIGHT_MASK) ==
+                        Configuration.UI_MODE_NIGHT_YES
+            }
+        }
 
+        if (isDark && prefs.isAmoledModeEnabled()) {
+            theme.applyStyle(R.style.ThemeOverlay_Oxproxion_Amoled, true)
+        }
 
-        if (savedInstanceState == null && SharedPreferencesHelper(this).getBiometricEnabled()) {
+        // Full-document render for WebView-based PDF printing (printButton)
+        android.webkit.WebView.enableSlowWholeDocumentDraw()
+
+        if (savedInstanceState != null) {
+            isBiometricUnlocked = savedInstanceState.getBoolean(STATE_BIOMETRIC_UNLOCKED, false)
+            awaitingBiometricAuth = savedInstanceState.getBoolean(STATE_AWAITING_BIOMETRIC_AUTH, false)
+        }
+
+        // Always construct BiometricPrompt in onCreate() so configuration changes
+        // re-attach the callback to any active prompt without orphaning it.
+        biometricPrompt = createBiometricPrompt()
+
+        /* ------------------------------------------------------ */
+        /* 1.  Auth gate: halt until unlocked                     */
+        /* ------------------------------------------------------ */
+        if (prefs.getBiometricEnabled() && !isBiometricUnlocked) {
             val bm = BiometricManager.from(this)
             when (bm.canAuthenticate(BIOMETRIC_STRONG)) {
-                BiometricManager.BIOMETRIC_SUCCESS -> showBiometricGate()
+                BiometricManager.BIOMETRIC_SUCCESS,
+                BiometricManager.BIOMETRIC_STATUS_UNKNOWN -> {
+                    if (!awaitingBiometricAuth) {
+                        awaitingBiometricAuth = true
+                        showBiometricGate()
+                    }
+                }
+                BiometricManager.BIOMETRIC_ERROR_HW_UNAVAILABLE -> {
+                    Toast.makeText(
+                        this,
+                        "Biometric hardware temporarily unavailable. Try again shortly.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    finish()
+                }
                 else -> {
-                    // Optional: Auto-disable to avoid repeated warnings on future launches
-                    SharedPreferencesHelper(this).saveBiometricEnabled(false)
-
+                    prefs.saveBiometricEnabled(false)
                     Toast.makeText(
                         this,
                         "Biometrics unavailable—proceeding without lock. Enable in Settings > Security for added security.",
                         Toast.LENGTH_LONG
                     ).show()
-
-                    // Log for debugging/analytics if needed
-                    //Log.w("MainActivity", "Biometrics skipped: ${bm.canAuthenticate(BIOMETRIC_STRONG)}")
-
-                    continueOnCreate() // Proceed without auth
-                    return
+                    isBiometricUnlocked = true
+                    continueOnCreate()
                 }
             }
-            return // Still halt until auth succeeds if available
+            return
         }
 
         /* ------------------------------------------------------ */
@@ -64,65 +135,71 @@ class MainActivity : AppCompatActivity() {
         continueOnCreate()
     }
 
-    private fun showBiometricGate() {
-        biometricExecutor = ContextCompat.getMainExecutor(this)
-        biometricPrompt = BiometricPrompt(this, biometricExecutor,
+    private fun createBiometricPrompt(): BiometricPrompt {
+        return BiometricPrompt(
+            this,
+            mainExecutor,
             object : BiometricPrompt.AuthenticationCallback() {
                 override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
                     super.onAuthenticationError(errorCode, errString)
-                    Toast.makeText(this@MainActivity, "Authentication error", Toast.LENGTH_SHORT).show()
+                    awaitingBiometricAuth = false
+                    val message = when (errorCode) {
+                        BiometricPrompt.ERROR_LOCKOUT,
+                        BiometricPrompt.ERROR_LOCKOUT_PERMANENT -> errString
+                        else -> "Authentication error"
+                    }
+                    Toast.makeText(this@MainActivity, message, Toast.LENGTH_SHORT).show()
                     finish()
                 }
 
                 override fun onAuthenticationFailed() {
                     super.onAuthenticationFailed()
                     Toast.makeText(this@MainActivity, "Authentication failed", Toast.LENGTH_SHORT).show()
-                    finish()
                 }
 
                 override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
                     super.onAuthenticationSucceeded(result)
-                    continueOnCreate() // unlock OK → proceed
+                    awaitingBiometricAuth = false
+                    isBiometricUnlocked = true
+                    ensureServiceRunning()
+                    continueOnCreate()
                 }
-            })
+            }
+        )
+    }
 
-        promptInfo = BiometricPrompt.PromptInfo.Builder()
+    private fun showBiometricGate() {
+        val info = BiometricPrompt.PromptInfo.Builder()
             .setTitle("Unlock oxproxion")
             .setSubtitle("Use your biometric credential")
             .setNegativeButtonText("Cancel")
             .setAllowedAuthenticators(BIOMETRIC_STRONG)
             .build()
 
-        biometricPrompt.authenticate(promptInfo)
+        biometricPrompt.authenticate(info)
     }
 
     private fun continueOnCreate() {
         setContentView(R.layout.activity_main)
         askNotificationPermission()
-        val sharedPreferencesHelper = SharedPreferencesHelper(this)
-        sharedPreferencesHelper.seedDefaultModelsIfNeeded()
-        sharedPreferencesHelper.seedDefaultSystemMessagesIfNeeded()
-        if (!sharedPreferencesHelper.hasMigratedMaverick()) {
-            // 1. Swap the active model if it was Maverick
-            val currentSavedModel = sharedPreferencesHelper.getPreferenceModelnew()
+
+        prefs.seedDefaultModelsIfNeeded()
+        prefs.seedDefaultSystemMessagesIfNeeded()
+        prefs.migrateNotiActionsIfNeeded()
+        if (!prefs.hasMigratedMaverick()) {
+            val currentSavedModel = prefs.getPreferenceModelnew()
             if (currentSavedModel == "meta-llama/llama-4-maverick") {
-                sharedPreferencesHelper.savePreferenceModelnewchat("openrouter/free")
+                prefs.savePreferenceModelnewchat("openrouter/free")
             }
 
-            // 2. Scrub any old custom "openrouter/free" entries to prevent duplicates
-            val customModels = sharedPreferencesHelper.getCustomModels()
+            val customModels = prefs.getCustomModels()
             val initialSize = customModels.size
-
-            // Remove any custom model matching the identifier (ignoring case just in case)
             customModels.removeAll { it.apiIdentifier.equals("openrouter/free", ignoreCase = true) }
-
-            // If we actually deleted something, save the clean list back to SharedPreferences
             if (customModels.size < initialSize) {
-                sharedPreferencesHelper.saveCustomModels(customModels)
+                prefs.saveCustomModels(customModels)
             }
 
-            // 3. Mark as complete so this never runs again
-            sharedPreferencesHelper.setMigratedMaverick()
+            prefs.setMigratedMaverick()
         }
 
         if (supportFragmentManager.findFragmentById(R.id.fragment_container) == null) {
@@ -139,8 +216,12 @@ class MainActivity : AppCompatActivity() {
             supportFragmentManager.beginTransaction()
                 .add(R.id.fragment_container, chatFragment, "ChatFragment")
                 .commitNow()
+
+            if (intent?.getBooleanExtra("open_reader_mode", false) == true) {
+                chatFragment.enterReaderModeFromNotification()
+            }
         }
-        // NEW: Auto‑apply "digital assistant" preset for assistant launches
+
         if (intent?.action in listOf(Intent.ACTION_ASSIST, Intent.ACTION_VOICE_COMMAND)) {
             val digitalAssistantPreset = findDigitalAssistantPreset()
             if (digitalAssistantPreset != null) {
@@ -149,6 +230,7 @@ class MainActivity : AppCompatActivity() {
                 vm.signalPresetApplied()
             }
         }
+
         val vm: ChatViewModel by viewModels()
         handlePresetIntent(intent)
         if (intent.getBooleanExtra("autosend", false)) {
@@ -162,11 +244,12 @@ class MainActivity : AppCompatActivity() {
                 val clearChat = intent.getBooleanExtra("clear_chat", false)
                 if (clearChat) vm.startNewChat()
                 vm.consumeSharedText(text)
-                val sharedPreferencesHelper = SharedPreferencesHelper(this)
-                val systemMessageTitle = sharedPreferencesHelper.getSelectedSystemMessage().title
+
+                val systemMessageTitle = prefs.getSelectedSystemMessage().title
                 Toast.makeText(this, systemMessageTitle, Toast.LENGTH_SHORT).show()
             }
         }
+
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 val fragment = supportFragmentManager.findFragmentById(R.id.fragment_container)
@@ -181,14 +264,11 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         })
-        startForegroundService()
-       // if (sharedPreferencesHelper.getNotiPreference()) startForegroundService()
     }
+
     override fun onKeyLongPress(keyCode: Int, event: KeyEvent?): Boolean {
         val currentFragment = supportFragmentManager.findFragmentById(R.id.fragment_container)
         if (currentFragment is OnKeyboardShortcutListener) {
-            // We pass the event back into handleKeyDown, but the Fragment's 'isLongPress' check
-            // will now be 'true' because the system successfully tracked it.
             if (currentFragment.handleKeyDown(keyCode, event)) {
                 return true
             }
@@ -198,104 +278,55 @@ class MainActivity : AppCompatActivity() {
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         if (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
-            event?.startTracking() // Required for isLongPress to work in the Fragment!
+            event?.startTracking()
         }
-        val currentFragment = supportFragmentManager.findFragmentById(R.id.fragment_container) // Or however you get your current fragment
-
+        val currentFragment = supportFragmentManager.findFragmentById(R.id.fragment_container)
         if (currentFragment is OnKeyboardShortcutListener) {
             if (currentFragment.handleKeyDown(keyCode, event)) {
-                return true // The fragment handled the shortcut
+                return true
             }
         }
-
-        // 2. If the fragment didn't handle it, or no fragment is active,
-        //    handle it in the Activity (for global app shortcuts)
-
-
-        // Let the system handle unhandled keys (e.g., volume, back button)
         return super.onKeyDown(keyCode, event)
     }
 
     private fun askNotificationPermission() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {   // 33
-            if (ContextCompat.checkSelfPermission(this,
-                    Manifest.permission.POST_NOTIFICATIONS) !=
-                PackageManager.PERMISSION_GRANTED) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
+                PackageManager.PERMISSION_GRANTED
+            ) {
                 requestPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
         }
-        // on 31/32 the permission doesn’t exist, notifications are enabled by default
     }
-    /*private fun startForegroundService() {
-        if (ForegroundService.isRunningForeground) return  // Guard to prevent restarts
-        try {
-            val serviceIntent = Intent(this, ForegroundService::class.java)
-            // Optionally pass initial title if needed
-           // val vm: ChatViewModel by viewModels()
-           // val displayName = vm.getModelDisplayName(vm.activeChatModel.value ?: "Unknown Model")
-           // serviceIntent.putExtra("initial_title", displayName)
-            startService(serviceIntent)
-        } catch (e: Exception) {
-           // Log.e("MainActivity", "Failed to start foreground service", e)
-        }
-    }*/
-    private fun startForegroundService() {
-        if (ForegroundService.isRunningForeground) return
-        try {
-            val serviceIntent = Intent(this, ForegroundService::class.java)
-            ContextCompat.startForegroundService(this, serviceIntent)  // ← From startService()
-        } catch (e: Exception) {
-         //   Log.e("MainActivity", "Failed to start foreground service", e)
-        }
-    }
-
-    /*private fun startForegroundService() {
-        try {
-            val serviceIntent = Intent(this, ForegroundService::class.java)
-            startService(serviceIntent)
-        } catch (e: Exception) {
-            Log.e("ChatFragment", "Failed to start foreground service", e)
-        }
-    }*/
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+
+        // Defer intent execution if the biometric gate has not been cleared yet
+        if (prefs.getBiometricEnabled() && !isBiometricUnlocked) {
+            return
+        }
+
         if (intent.getBooleanExtra("from_notification", false)) {
-            (supportFragmentManager.findFragmentById(R.id.fragment_container) as? ChatFragment)
-                ?.onOpenedFromNotification()
+            val chatFragment = supportFragmentManager.findFragmentById(R.id.fragment_container) as? ChatFragment
+            if (intent.getBooleanExtra("open_reader_mode", false)) {
+                chatFragment?.enterReaderModeFromNotification()
+            } else {
+                chatFragment?.onOpenedFromNotification()
+            }
         }
         handlePresetIntent(intent)
 
         if (intent.action == Intent.ACTION_SEND && "text/plain" == intent.type && !intent.getBooleanExtra("autosend", false)) {
             intent.getStringExtra(Intent.EXTRA_TEXT)?.let { text ->
                 val vm: ChatViewModel by viewModels()
-                val sharedPreferencesHelper = SharedPreferencesHelper(this)
                 vm.consumeSharedText(text)
-                val systemMessageTitle = sharedPreferencesHelper.getSelectedSystemMessage().title
+                val systemMessageTitle = prefs.getSelectedSystemMessage().title
                 Toast.makeText(this, systemMessageTitle, Toast.LENGTH_SHORT).show()
-                //Toast.makeText(this, "Text received", Toast.LENGTH_LONG).show()
-                //val fragment = supportFragmentManager.findFragmentById(R.id.fragment_container)
-                //if (fragment is ChatFragment) {
-                //    fragment.setSharedText(text)
-                //  }
             }
-
         }
 
-        /*  if (intent.getBooleanExtra("autosend", false)) {
-              intent.getStringExtra("shared_text")?.let { text ->
-                  val vm: ChatViewModel by viewModels()
-                  val sharedPreferencesHelper = SharedPreferencesHelper(this)
-                  val clearChat = intent.getBooleanExtra("clear_chat", false)
-                  if (clearChat) {
-                      vm.startNewChat()  // Clear the chat
-                  }
-                  vm.consumeSharedTextautosend(text)
-                  val systemMessageTitle = sharedPreferencesHelper.getSelectedSystemMessage().title
-                  Toast.makeText(this, "System: $systemMessageTitle", Toast.LENGTH_SHORT).show()
-              }
-          }*/
         val vm: ChatViewModel by viewModels()
         if (intent.getBooleanExtra("autosend", false)) {
             intent.getStringExtra("shared_text")?.let { text ->
@@ -308,21 +339,22 @@ class MainActivity : AppCompatActivity() {
                 val clearChat = intent.getBooleanExtra("clear_chat", false)
                 if (clearChat) vm.startNewChat()
                 vm.consumeSharedText(text)
-                val sharedPreferencesHelper = SharedPreferencesHelper(this)
-                val systemMessageTitle = sharedPreferencesHelper.getSelectedSystemMessage().title
+
+                val systemMessageTitle = prefs.getSelectedSystemMessage().title
                 Toast.makeText(this, systemMessageTitle, Toast.LENGTH_SHORT).show()
             }
         }
+
         val isAssistLaunch = intent.action in listOf(Intent.ACTION_ASSIST)
         if (isAssistLaunch) {
             val digitalAssistantPreset = findDigitalAssistantPreset()
             if (digitalAssistantPreset != null) {
-                val vm: ChatViewModel by viewModels()
-                PresetManager.applyPreset(this, vm, digitalAssistantPreset)
-                vm.signalPresetApplied()
+                val assistVm: ChatViewModel by viewModels()
+                PresetManager.applyPreset(this, assistVm, digitalAssistantPreset)
+                assistVm.signalPresetApplied()
             }
             val fragment = supportFragmentManager.findFragmentById(R.id.fragment_container) as? ChatFragment
-            fragment?.startSpeechRecognitionSafely()  // Custom method below
+            fragment?.startSpeechRecognitionSafely()
         }
     }
 
@@ -333,11 +365,11 @@ class MainActivity : AppCompatActivity() {
             preset.title.lowercase().trim() == "digital assistant"
         }
     }
+
     private fun handlePresetIntent(intent: Intent) {
         if (intent.getBooleanExtra("apply_preset", false)) {
             val presetId = intent.getStringExtra("preset_id") ?: return
 
-            // 1. Fetch the full Preset object from Repository
             val repository = PresetRepository(this)
             val preset = repository.findById(presetId)
 
@@ -347,9 +379,7 @@ class MainActivity : AppCompatActivity() {
             }
 
             val vm: ChatViewModel by viewModels()
-            val prefs = SharedPreferencesHelper(this)
 
-            // 2. Validation (Model and System Message still exist)
             val allModels = (vm.getBuiltInModels() + prefs.getCustomModels()).distinctBy { it.apiIdentifier.lowercase() }
             if (allModels.none { it.apiIdentifier.equals(preset.modelIdentifier, ignoreCase = true) }) {
                 Toast.makeText(this, "Preset not applied: Model \"${preset.modelIdentifier}\" no longer exists.", Toast.LENGTH_LONG).show()
@@ -362,11 +392,9 @@ class MainActivity : AppCompatActivity() {
                 return
             }
 
-            // 3. Apply the Preset (This now includes Web Search via PresetManager)
             PresetManager.applyPreset(this, vm, preset)
             vm.signalPresetApplied()
 
-            // 4. Handle the shared text
             val sharedText = intent.getStringExtra("shared_text")
             if (sharedText != null) {
                 if (intent.getBooleanExtra("clear_chat", false)) {
@@ -380,75 +408,14 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            // Clear the flag to prevent re-applying on rotation
             intent.removeExtra("apply_preset")
         }
     }
-   /* private fun handlePresetIntent(intent: Intent) {
-        if (intent.getBooleanExtra("apply_preset", false)) {
-            val presetId = intent.getStringExtra("preset_id") ?: return
-            val presetTitle = intent.getStringExtra("preset_title") ?: return
-            val presetModel = intent.getStringExtra("preset_model") ?: return
-            val systemMessageTitle = intent.getStringExtra("preset_system_message_title") ?: return
-            val systemMessagePrompt = intent.getStringExtra("preset_system_message_prompt") ?: return
-            val systemMessageIsDefault = intent.getBooleanExtra("preset_system_message_is_default", false)
-            val streaming = intent.getBooleanExtra("preset_streaming", false)
-            val reasoning = intent.getBooleanExtra("preset_reasoning", false)
-            val conversationMode = intent.getBooleanExtra("preset_conversation_mode", false)
-            val systemMessage = SystemMessage(systemMessageTitle, systemMessagePrompt, isDefault = systemMessageIsDefault)
-            val preset = Preset(
-                id = presetId,
-                title = presetTitle,
-                modelIdentifier = presetModel,
-                systemMessage = systemMessage,
-                streaming = streaming,
-                reasoning = reasoning,
-                conversationMode = conversationMode
-            )
 
-            val vm: ChatViewModel by viewModels()
-            // --- VALIDATION ---
-            val prefs = SharedPreferencesHelper(this)
-            val allModels = (vm.getBuiltInModels() + prefs.getCustomModels()).distinctBy { it.apiIdentifier.lowercase() }
-            if (allModels.none { it.apiIdentifier.equals(preset.modelIdentifier, ignoreCase = true) }) {
-                Toast.makeText(this, "Preset not applied: Model \"${preset.modelIdentifier}\" no longer exists.", Toast.LENGTH_LONG).show()
-                return
-            }
-
-            val allMessages = listOf(prefs.getDefaultSystemMessage()) + prefs.getCustomSystemMessages()
-            if (allMessages.none { it.title == preset.systemMessage.title && it.prompt == preset.systemMessage.prompt }) {
-                Toast.makeText(this, "Preset not applied: System message \"${preset.systemMessage.title}\" no longer exists.", Toast.LENGTH_LONG).show()
-                return
-            }
-            // --- END VALIDATION ---
-
-
-            PresetManager.applyPreset(this, vm, preset)
-          /*  if (ForegroundService.isRunningForeground && prefs.getNotiPreference()) {
-                val displayName = vm.getModelDisplayName(preset.title)
-                ForegroundService.updateNotificationStatusSilently(displayName, "Preset Applied")
-            }*/
-            vm.signalPresetApplied()
-            //Toast.makeText(this, "Preset Applied: ${preset.title}", Toast.LENGTH_SHORT).show()
-
-            val sharedText = intent.getStringExtra("shared_text")
-            if (sharedText != null) {
-                val clearChat = intent.getBooleanExtra("clear_chat", false)
-                if (clearChat) {
-                    vm.startNewChat()
-                }
-
-                if (intent.getBooleanExtra("autosend_preset", false)) {
-                    vm.consumeSharedTextautosend(sharedText)
-                } else if (intent.getBooleanExtra("input_only_preset", false)) {
-                    vm.consumeSharedText(sharedText)
-                }
-            }
-            // Clear the preset flag to prevent re-applying on config change
-            intent.removeExtra("apply_preset")
+    private fun ensureServiceRunning() {
+        if (!ForegroundService.isRunningForeground) {
+            val intent = Intent(this, ForegroundService::class.java)
+            startForegroundService(intent)
         }
-    }*/
-
-
-
+    }
 }

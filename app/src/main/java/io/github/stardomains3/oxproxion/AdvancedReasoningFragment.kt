@@ -1,28 +1,37 @@
 package io.github.stardomains3.oxproxion
 
+
 import android.content.res.ColorStateList
 import android.graphics.PorterDuff
 import android.os.Bundle
-import android.text.Editable
-import android.text.TextWatcher
 import android.view.View
-import androidx.appcompat.widget.SwitchCompat
+import android.widget.LinearLayout
+import androidx.core.content.ContextCompat
 import androidx.core.graphics.toColorInt
 import androidx.fragment.app.Fragment
+import androidx.fragment.app.activityViewModels
 import com.google.android.material.appbar.MaterialToolbar
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.button.MaterialButtonToggleGroup
 import com.google.android.material.materialswitch.MaterialSwitch
 import com.google.android.material.textfield.TextInputEditText
-import kotlin.ranges.until
-import kotlin.text.toIntOrNull
 
 class AdvancedReasoningFragment : Fragment(R.layout.fragment_advanced_reasoning) {
 
     private lateinit var sharedPreferencesHelper: SharedPreferencesHelper
+    private val viewModel: ChatViewModel by activityViewModels()
+    // Fixed set for LAN servers (canonical values; request code maps per provider)
+    private val lanEfforts = listOf("none", "low", "medium", "high")
+
     private lateinit var effortGroup: MaterialButtonToggleGroup
     private lateinit var includeSwitch: MaterialSwitch
     private lateinit var maxTokensEdit: TextInputEditText
+
+    // Maps generated button IDs -> effort values ("default", "high", "none", etc.)
+    private val effortButtonMap = mutableMapOf<Int, String>()
+
+    // Shown when the model publishes no supported_efforts (or is unknown)
+    private val fallbackEfforts = listOf("minimal", "low", "medium", "high")
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
@@ -30,137 +39,174 @@ class AdvancedReasoningFragment : Fragment(R.layout.fragment_advanced_reasoning)
         sharedPreferencesHelper = SharedPreferencesHelper(requireContext())
 
         val toolbar = view.findViewById<MaterialToolbar>(R.id.toolbar)
-        toolbar.setNavigationOnClickListener {
-            parentFragmentManager.popBackStack()
-        }
+        toolbar.setNavigationOnClickListener { parentFragmentManager.popBackStack() }
 
-        // Inflate menu directly on the toolbar
+        // ---- Toolbar advanced on/off toggle ----
         toolbar.inflateMenu(R.menu.advanced_reasoning_menu)
         val menuItem = toolbar.menu.findItem(R.id.menu_advanced_toggle)
         if (menuItem != null) {
-            val advancedToggle = menuItem.actionView as MaterialSwitch // CHANGE THIS LINE
-            val isEnabled = sharedPreferencesHelper.getAdvancedReasoningEnabled()
-            advancedToggle.isChecked = isEnabled
+            val advancedToggle = menuItem.actionView as MaterialSwitch
+            advancedToggle.isChecked = sharedPreferencesHelper.getAdvancedReasoningEnabled()
 
-            val thumbTintSelector = ColorStateList(
+            val thumbTint = ColorStateList(
                 arrayOf(
                     intArrayOf(android.R.attr.state_checked),
                     intArrayOf(-android.R.attr.state_checked)
                 ),
-                intArrayOf(
-                    "#000000".toColorInt(),  // Checked state color
-                    "#686868".toColorInt()   // Unchecked state color
-                )
+                intArrayOf("#000000".toColorInt(), "#686868".toColorInt())
             )
-            val trackTintSelector = ColorStateList(
+            val trackTint = ColorStateList(
                 arrayOf(
                     intArrayOf(android.R.attr.state_checked),
                     intArrayOf(-android.R.attr.state_checked)
                 ),
-                intArrayOf(
-                    "#a0610a".toColorInt(),  // On state color
-                    "#000000".toColorInt()   // Off state color
-                )
+                intArrayOf("#a0610a".toColorInt(), "#000000".toColorInt())
             )
-            advancedToggle.trackTintList = trackTintSelector
-            advancedToggle.thumbTintList = thumbTintSelector
+            advancedToggle.trackTintList = trackTint
+            advancedToggle.thumbTintList = thumbTint
             advancedToggle.thumbTintMode = PorterDuff.Mode.SRC_ATOP
             advancedToggle.trackTintMode = PorterDuff.Mode.SRC_ATOP
             advancedToggle.setOnCheckedChangeListener { _, isChecked ->
                 sharedPreferencesHelper.saveAdvancedReasoningEnabled(isChecked)
-                updateControlsEnabled(isChecked)
+                updateControlsEnabled()
             }
         }
 
+        // ---- Wire up views ----
         effortGroup = view.findViewById(R.id.effortGroup)
         includeSwitch = view.findViewById(R.id.includeSwitch)
         maxTokensEdit = view.findViewById(R.id.maxTokensEdit)
-        val isEnabled = sharedPreferencesHelper.getAdvancedReasoningEnabled()
-        updateControlsEnabled(isEnabled)
-        loadSettings()
-        effortGroup.addOnButtonCheckedListener { group, checkedId, isChecked ->
+
+        // ---- Build dynamic effort buttons from the active model's capabilities ----
+        val modelId = viewModel.activeChatModel.value
+        val isLan = viewModel.isLanModel(modelId)
+        val model = viewModel.getOpenRouterModelById(modelId)
+
+        val efforts = when {
+            isLan -> lanEfforts
+            model?.reasoningEfforts?.isNotEmpty() == true -> model.reasoningEfforts
+            else -> fallbackEfforts
+        }
+        buildEffortButtons(efforts, model?.reasoningDefaultEffort)
+
+
+        effortGroup.addOnButtonCheckedListener { _, checkedId, isChecked ->
             if (isChecked) {
-                val effort = when (checkedId) {
-                    R.id.buttonMinimal -> "minimal"
-                    R.id.buttonLow -> "low"
-                    R.id.buttonMedium -> "medium"
-                    R.id.buttonHigh -> "high"
-                    else -> "medium"
+                effortButtonMap[checkedId]?.let { effort ->
+                    sharedPreferencesHelper.saveReasoningEffort(effort)
                 }
-                sharedPreferencesHelper.saveReasoningEffort(effort)
             }
         }
 
-
-        includeSwitch.setOnCheckedChangeListener { _, isChecked ->
-            sharedPreferencesHelper.saveReasoningExclude(!isChecked)  // exclude = !include
-        }
-
-        maxTokensEdit.addTextChangedListener(object : TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
-                val value = s?.toString()?.toIntOrNull()
-                sharedPreferencesHelper.saveReasoningMaxTokens(value)
-                effortGroup.isEnabled = value == null
-            }
-            override fun afterTextChanged(s: Editable?) {}
-        })
-
-        val thumbTintSelector = ColorStateList(
+        // ---- Include (display) switch ----
+        val switchThumbTint = ColorStateList(
             arrayOf(
                 intArrayOf(android.R.attr.state_checked),
                 intArrayOf(-android.R.attr.state_checked)
             ),
-            intArrayOf(
-                "#000000".toColorInt(),  // Checked state color
-                "#686868".toColorInt()   // Unchecked state color
-            )
+            intArrayOf("#000000".toColorInt(), "#686868".toColorInt())
         )
-        val trackTintSelector = ColorStateList(
+        val switchTrackTint = ColorStateList(
             arrayOf(
                 intArrayOf(android.R.attr.state_checked),
                 intArrayOf(-android.R.attr.state_checked)
             ),
-            intArrayOf(
-                "#a0610a".toColorInt(),  // On state color
-                "#000000".toColorInt()   // Off state color
-            )
+            intArrayOf("#a0610a".toColorInt(), "#000000".toColorInt())
         )
-
-// Apply to your MaterialSwitch instance
-        includeSwitch.trackTintList = trackTintSelector
-        includeSwitch.thumbTintList = thumbTintSelector
+        includeSwitch.trackTintList = switchTrackTint
+        includeSwitch.thumbTintList = switchThumbTint
         includeSwitch.thumbTintMode = PorterDuff.Mode.SRC_ATOP
         includeSwitch.trackTintMode = PorterDuff.Mode.SRC_ATOP
+        includeSwitch.isChecked = !sharedPreferencesHelper.getReasoningExclude()
+        includeSwitch.setOnCheckedChangeListener { _, isChecked ->
+            sharedPreferencesHelper.saveReasoningExclude(!isChecked)  // exclude = !include
+            viewModel.refreshReasoningVisibility()
+        }
+
+        // ---- Max reasoning tokens ----
+        maxTokensEdit.setText(sharedPreferencesHelper.getReasoningMaxTokens()?.toString() ?: "")
+        maxTokensEdit.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                sharedPreferencesHelper.saveReasoningMaxTokens(s?.toString()?.toIntOrNull())
+                updateControlsEnabled()
+            }
+            override fun afterTextChanged(s: android.text.Editable?) {}
+        })
+
+        // ---- Apply initial enabled state (single source of truth) ----
+        updateControlsEnabled()
+    }
+
+    /**
+     * Builds the effort buttons: "Default" first, then the model's supported efforts.
+     * Restores the stored selection; if the stored effort isn't valid for this model,
+     * visually selects the model's default_effort (or "Default").
+     * The stored pref is NOT rewritten here — resolveReasoningEffort() in the
+     * ViewModel handles invalid values at request time.
+     */
+    private fun buildEffortButtons(efforts: List<String>, defaultEffort: String?) {
+        effortGroup.removeAllViews()
+        effortButtonMap.clear()
+
+        val entries = mutableListOf<Pair<String, String>>() // value -> label
+        entries.add("default" to "Default")
+        efforts.forEach { effort ->
+            entries.add(effort to effort.replaceFirstChar { it.uppercase() })
+        }
+
+        entries.forEach { (value, label) ->
+            val button = MaterialButton(
+                requireContext(), null,
+                com.google.android.material.R.attr.materialButtonOutlinedStyle
+            ).apply {
+                id = View.generateViewId()
+                text = label
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+
+                // Apply backgroundTint and strokeColor
+                backgroundTintList = ContextCompat.getColorStateList(requireContext(), R.color.toggle_background_selector)
+                strokeColor = ContextCompat.getColorStateList(requireContext(), R.color.chestnut)
+            }
+
+            effortButtonMap[button.id] = value
+            effortGroup.addView(button)
+        }
+
+        // Restore selection
+        val stored = sharedPreferencesHelper.getReasoningEffort()
+        val selected = when {
+            stored == "default" -> "default"
+            stored in efforts -> stored
+            defaultEffort != null && defaultEffort in efforts -> defaultEffort
+            else -> "default"
+        }
+        effortButtonMap.entries.firstOrNull { it.value == selected }?.key?.let {
+            effortGroup.check(it)
+        }
+    }
+
+    private fun updateControlsEnabled() {
+        val advancedOn = sharedPreferencesHelper.getAdvancedReasoningEnabled()
 
         val maxTokens = sharedPreferencesHelper.getReasoningMaxTokens()
-        effortGroup.isEnabled = maxTokens == null || maxTokens <= 0
-    }
+        val effortAllowedByTokens = maxTokens == null || maxTokens <= 0
 
-    private fun loadSettings() {
-        val effort = sharedPreferencesHelper.getReasoningEffort()
-        val buttonId = when (effort) {
-            "minimal" -> R.id.buttonMinimal
-            "low" -> R.id.buttonLow
-            "medium" -> R.id.buttonMedium
-            "high" -> R.id.buttonHigh
-            else -> R.id.buttonMedium
-        }
-        effortGroup.check(buttonId)
+        val effortEnabled = advancedOn && effortAllowedByTokens   // ← no more effortRelevant
 
-        includeSwitch.isChecked = !sharedPreferencesHelper.getReasoningExclude()
-        maxTokensEdit.setText(sharedPreferencesHelper.getReasoningMaxTokens()?.toString() ?: "")
-    }
-
-    private fun updateControlsEnabled(enabled: Boolean) {
-        effortGroup.isEnabled = enabled
+        effortGroup.isEnabled = effortEnabled
         for (i in 0 until effortGroup.childCount) {
             val button = effortGroup.getChildAt(i) as MaterialButton
-            button.isEnabled = enabled
-            button.isClickable = enabled
+            button.isEnabled = effortEnabled
+            button.isClickable = effortEnabled
         }
-        includeSwitch.isEnabled = enabled
-        includeSwitch.isClickable = enabled
-        maxTokensEdit.isEnabled = enabled
+
+        includeSwitch.isEnabled = advancedOn
+        includeSwitch.isClickable = advancedOn
+        maxTokensEdit.isEnabled = advancedOn
     }
+
 }

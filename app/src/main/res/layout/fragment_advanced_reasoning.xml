@@ -16,6 +16,7 @@
         app:title="Advanced Reasoning"
         app:titleTextColor="?android:attr/textColorPrimary"
         android:background="?attr/colorSurface"
+        app:navigationIconTint="?attr/colorOnSurfaceVariant"
         app:navigationIcon="@drawable/is_backarrow" />
 
     <ScrollView
@@ -33,11 +34,11 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_gravity="center"
-                android:text="Note: You can set Effort OR Max Reasoning Tokens, not both. Setting Max Reasoning Tokens disables Effort. To use Effort, make sure Max Reasoning Tokens has no value."
+                android:text="Set Effort OR Max Reasoning Tokens, not both — a token value overrides Effort.\n\nDisplay in Response shows the model's reasoning in a collapsible bubble above the reply. When off, reasoning is still generated (and billed) but not shown.\n\nDefault = let the model use its own effort level"
                 android:textColor="?android:attr/textColorSecondary"
                 android:textSize="14sp"
                 android:layout_marginBottom="16dp"
-                android:gravity="center" />
+                android:textAlignment="center" />
 
             <!-- Effort Selector -->
             <TextView
@@ -45,7 +46,8 @@
                 android:layout_height="wrap_content"
                 android:layout_gravity="center"
                 android:text="Effort Level:"
-                android:textColor="?attr/colorPrimary"
+                android:id="@+id/effortLabel"
+                android:textColor="?android:attr/textColorPrimary"
                 android:textSize="18sp"
                 android:layout_marginBottom="16dp" />
 
@@ -61,39 +63,8 @@
                     app:layout_constraintStart_toStartOf="parent"
                     app:layout_constraintEnd_toEndOf="parent"
                     app:layout_constraintTop_toTopOf="parent"
-                    app:singleSelection="true">
-
-                    <com.google.android.material.button.MaterialButton
-                        android:id="@+id/buttonMinimal"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:text="Minimal"
-                        style="?attr/materialButtonOutlinedStyle" />
-
-                    <com.google.android.material.button.MaterialButton
-                        android:id="@+id/buttonLow"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:text="Low"
-                        style="?attr/materialButtonOutlinedStyle" />
-
-                    <com.google.android.material.button.MaterialButton
-                        android:id="@+id/buttonMedium"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:text="Medium"
-                        style="?attr/materialButtonOutlinedStyle" />
-
-                    <com.google.android.material.button.MaterialButton
-                        android:id="@+id/buttonHigh"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:text="High"
-                        style="?attr/materialButtonOutlinedStyle" />
+                    app:singleSelection="true"
+                    app:selectionRequired="true">
 
                 </com.google.android.material.button.MaterialButtonToggleGroup>
             </androidx.constraintlayout.widget.ConstraintLayout>
@@ -111,7 +82,7 @@
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
                     android:layout_weight="1"
-                    android:text="Include in Response:"
+                    android:text="Display in Response:"
                     android:textColor="?attr/colorPrimary"
                     android:textSize="16sp"
                     />
@@ -129,12 +100,14 @@
                 android:layout_height="wrap_content"
                 android:layout_gravity="center"
                 android:text="Max Reasoning Tokens:"
-                android:textColor="?attr/colorPrimary"
+                android:textColor="?android:attr/textColorPrimary"
                 android:textSize="16sp"
                 android:layout_marginBottom="16dp" />
 
             <com.google.android.material.textfield.TextInputLayout
+
                 android:layout_width="200dp"
+                app:boxBackgroundColor="?attr/colorSurfaceContainerHighest"
                 android:layout_height="wrap_content"
                 android:layout_gravity="center"
                 app:boxStrokeColor="?attr/colorPrimary"

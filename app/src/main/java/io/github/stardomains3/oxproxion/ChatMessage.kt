@@ -27,5 +27,8 @@ data class ChatMessage(
     val promptTokens: Int? = null,
     val completionTokens: Int? = null,
     val reasoningTokens: Int? = null,
-    val durationMs: Long? = null
+    val durationMs: Long? = null,
+    val reasoning: String? = null,
+    val toolCalls: String? = null,
+    val toolCallId: String? = null
 )

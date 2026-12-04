@@ -2,6 +2,7 @@ package io.github.stardomains3.oxproxion
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.content.res.Configuration
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
@@ -20,7 +21,8 @@ class SharedPreferencesHelper(context: Context) {
     private val apiKeysPrefs: SharedPreferences =
         context.getSharedPreferences(API_KEYS_PREFS_STORE, Context.MODE_PRIVATE)
     val mainPrefs: SharedPreferences = context.getSharedPreferences(MAIN_PREFS, Context.MODE_PRIVATE)
-    private val json = Json { ignoreUnknownKeys = true }
+    private val json = Json { ignoreUnknownKeys = true
+        coerceInputValues = true}
     private val gson = Gson() // Kept temporarily for migration only
     interface OnTimeoutChangedListener {
         fun onTimeoutChanged(newMinutes: Int)
@@ -32,14 +34,35 @@ class SharedPreferencesHelper(context: Context) {
         this.timeoutListener = listener
     }
     companion object {
+        const val ALIAS_OPENROUTER = "openrouter_api_key"
+        const val ALIAS_BRAVE = "brave_search_api_key"
+        private const val KEY_TOOL_APPROVAL = "tool_approval_enabled"
+        private const val PREF_LAN_ADMIN_KEY = "lan_admin_key"
+        private const val PREF_ALLOW_INSECURE_LAN_TLS = "allow_insecure_lan_tls"
         private const val KEY_WATERMARK_STT_ENABLED = "watermark_stt_enabled"
+        private const val KEY_READING_FOCUS_DIM_ENABLED = "reading_focus_dim_enabled"
+        private const val KEY_PREFER_FULLSCREEN_CHAT = "prefer_fullscreen_chat"
+        private const val KEY_FLOATING_TRANSCRIBE_X = "floating_transcribe_x"
+        private const val KEY_FLOATING_TRANSCRIBE_Y = "floating_transcribe_y"
+        private const val PREF_LAN_TLS_NOTICE_SHOWN = "lan_tls_notice_shown"
+        const val NOTI_ACTION_READER = "reader"
+        const val NOTI_ACTION_COPY = "copy"
+        const val NOTI_ACTION_OPEN = "open"
+        const val NOTI_ACTION_DISMISS = "dismiss"
+        // In companion object:
+        private const val KEY_AUTO_READER_MODE_ON_RESPONSE = "auto_reader_mode_on_response"
 
         private const val KEY_VOICE_INPUT_MODEL = "voice_input_model"
         private const val KEY_VOICE_INPUT_PROVIDER = "voice_input_provider" // "lan", "cloud", "off"
         private const val KEY_THEME_MODE = "theme_mode"
+        private const val KEY_MODEL_LIST_SCHEMA_VERSION = "model_list_schema_version"
         const val THEME_SYSTEM = 0
         const val THEME_LIGHT = 1
         const val THEME_DARK = 2
+        private const val KEY_OR_IMAGE_ASPECT_RATIO_PREFIX = "or_img_ar_"
+        private const val KEY_OR_IMAGE_RESOLUTION_PREFIX = "or_img_res_"
+        private const val KEY_OR_IMAGE_QUALITY_PREFIX = "or_img_q_"
+        private const val KEY_OR_IMAGE_FORMAT_PREFIX = "or_img_fmt_"
         private const val KEY_INFERENCE_TEMP_ENABLED = "inference_temp_enabled"
         private const val KEY_INFERENCE_TEMP_VALUE = "inference_temp_value"
         private const val KEY_INFERENCE_TOP_P_ENABLED = "inference_top_p_enabled"
@@ -56,10 +79,15 @@ class SharedPreferencesHelper(context: Context) {
 
         const val LAN_PROVIDER_HERMES_AGENT = "hermes_agent"  // NEW - Hermes Agent provider
         private const val KEY_AUTO_BACK = "auto_back_enabled"
+        private const val KEY_WEB_FETCH_ENGINE = "web_fetch_engine"
+        const val KEY_AMOLED_MODE_ENABLED = "amoled_mode_enabled"
+        private const val KEY_WEB_FETCH_MAX_USES = "web_fetch_max_uses"
         private const val KEY_VOLUME_SCROLL = "volume_scroll_enabled"
         private const val KEY_ENABLED_TOOLS = "enabled_tools"
         private const val KEY_TOOLS_ENABLED = "tools_enabled_preference"
         const val LAN_PROVIDER_OMLX = "omlx"
+        const val LAN_PROVIDER_NATIV = "nativ"
+
         private const val KEY_CHAT_MEMORY_COUNT = "chat_memory_count"
         private const val KEY_ANIMATE_BAR_ON_ERROR = "animate_bar_on_error"
         private const val SAF_FOLDER_URI = "saffolderuri"
@@ -73,8 +101,19 @@ class SharedPreferencesHelper(context: Context) {
         const val LAN_API_KEY = "lan_api_key"  // NEW
         private const val KEY_TIMEOUT_MINUTES = "timeout_minutes"
         private const val KEY_DISABLE_WEB_SEARCH_AFTER_SEND = "disable_web_search_after_send"
+        const val BUBBLE_COLOR_UNSET = Int.MIN_VALUE   // -1 is a valid color (white), so use this
+        private const val KEY_AI_DAY = "bubble_ai_color_day"
+        private const val KEY_AI_NIGHT = "bubble_ai_color_night"
+        private const val KEY_USER_DAY = "bubble_user_color_day"
+        private const val KEY_USER_NIGHT = "bubble_user_color_night"
+        private const val KEY_AI_TEXT_DAY = "bubble_ai_text_day"
+        private const val KEY_AI_TEXT_NIGHT = "bubble_ai_text_night"
+        private const val KEY_USER_TEXT_DAY = "bubble_user_text_day"
+        private const val KEY_USER_TEXT_NIGHT = "bubble_user_text_night"
         private const val KEY_SCROLLERS_ENABLED = "scrollers_enabled"
+        private const val MAX_TOKENS_ENABLED = "max_tokens_enabled"
         private const val KEY_CUSTOM_PROMPTS = "custom_prompts"
+        private const val KEY_FLOATING_TRANSCRIBE_ENABLED = "floating_transcribe_enabled"
         private const val KEY_SCROLL_PROGRESS_ENABLED = "scroll_progress_enabled"
         private const val KEY_FONT_SIZE = "font_size"
         private const val KEY_CLEAR_CHAT_DEFAULT = "clear_chat_default"
@@ -109,6 +148,10 @@ class SharedPreferencesHelper(context: Context) {
         private const val KEY_NOTI_ENABLED = "noti_enabled"
         private const val KEY_EXT_ENABLED = "ext_enabled"
         private const val KEY_EXT_ENABLED2 = "ext_enabled2"
+        const val REQ_API_KEY_CHANGED = "api_key_changed"
+        const val REQ_OAUTH_RESULT = "oauth_result"
+        // in the REQ_OAUTH_RESULT bundle: "key" = String? (null/absent = failed/cancelled)
+        const val EXTRA_OAUTH_KEY = "key"
         private const val KEY_REASONING_ENABLED = "reasoning_enabled"
         private const val KEY_INFO_BAR_DISMISSED = "info_bar_dismissed"
         private const val KEY_SORT_ORDER = "sort_order"
@@ -155,6 +198,22 @@ class SharedPreferencesHelper(context: Context) {
             saveCustomModels(oldModels)
         }
     }
+    fun getWebFetchEngine(): String =
+        mainPrefs.getString(KEY_WEB_FETCH_ENGINE, "openrouter") ?: "openrouter"
+
+    fun saveWebFetchEngine(engine: String) =
+        mainPrefs.edit { putString(KEY_WEB_FETCH_ENGINE, engine) }
+    fun getPushToTalkEnabled(): Boolean =
+        mainPrefs.getBoolean("push_to_talk_enabled", false)
+
+    fun savePushToTalkEnabled(enabled: Boolean) {
+        mainPrefs.edit { putBoolean("push_to_talk_enabled", enabled) }
+    }
+    fun getWebFetchMaxUses(): Int =
+        mainPrefs.getInt(KEY_WEB_FETCH_MAX_USES, 0)  // 0 = unset (no limit)
+
+    fun saveWebFetchMaxUses(maxUses: Int) =
+        mainPrefs.edit { putInt(KEY_WEB_FETCH_MAX_USES, maxUses) }
 
     private fun migrateSystemMessages() {
         val oldJson = mainPrefs.getString(KEY_CUSTOM_SYSTEM_MESSAGES, null)
@@ -194,7 +253,40 @@ class SharedPreferencesHelper(context: Context) {
     fun saveInferenceTopPEnabled(enabled: Boolean) = mainPrefs.edit { putBoolean(KEY_INFERENCE_TOP_P_ENABLED, enabled) }
     fun getInferenceTopPValue(): String = mainPrefs.getString(KEY_INFERENCE_TOP_P_VALUE, "1.0") ?: "1.0"
     fun saveInferenceTopPValue(value: String) = mainPrefs.edit { putString(KEY_INFERENCE_TOP_P_VALUE, value) }
+    fun getModelListSchemaVersion(): Int =
+        mainPrefs.getInt(KEY_MODEL_LIST_SCHEMA_VERSION, 0)
 
+    fun saveModelListSchemaVersion(version: Int) {
+        mainPrefs.edit { putInt(KEY_MODEL_LIST_SCHEMA_VERSION, version) }
+    }
+    fun getLanAdminKey(): String = mainPrefs.getString(PREF_LAN_ADMIN_KEY, "")?.trim() ?: ""
+
+    fun setLanAdminKey(key: String) {
+        mainPrefs.edit { putString(PREF_LAN_ADMIN_KEY, key.trim()) }
+    }
+    fun getFloatingTranscribeEnabled(): Boolean =
+        mainPrefs.getBoolean(KEY_FLOATING_TRANSCRIBE_ENABLED, false)
+
+    fun saveFloatingTranscribeEnabled(enabled: Boolean) =
+        mainPrefs.edit { putBoolean(KEY_FLOATING_TRANSCRIBE_ENABLED, enabled) }
+
+    /**
+     * Saves the button's last dragged position.
+     * Pass -1 for both to reset to default position.
+     */
+    fun saveFloatingTranscribePos(x: Int, y: Int) =
+        mainPrefs.edit {
+            putInt(KEY_FLOATING_TRANSCRIBE_X, x)
+            putInt(KEY_FLOATING_TRANSCRIBE_Y, y)
+        }
+
+    /**
+     * Returns the saved position as a Pair(x, y).
+     * Returns (-1, -1) if never saved (use default position).
+     */
+    fun getFloatingTranscribePos(): Pair<Int, Int> =
+        mainPrefs.getInt(KEY_FLOATING_TRANSCRIBE_X, -1) to
+                mainPrefs.getInt(KEY_FLOATING_TRANSCRIBE_Y, -1)
     // Top K (Default: 40) - This one was already correct
     fun getInferenceTopKEnabled(): Boolean = mainPrefs.getBoolean(KEY_INFERENCE_TOP_K_ENABLED, false)
     fun saveInferenceTopKEnabled(enabled: Boolean) = mainPrefs.edit { putBoolean(KEY_INFERENCE_TOP_K_ENABLED, enabled) }
@@ -238,6 +330,12 @@ class SharedPreferencesHelper(context: Context) {
         val jsonString = json.encodeToString(prompts)
         mainPrefs.edit { putString(KEY_CUSTOM_PROMPTS, jsonString) }
     }
+    fun getAllowInsecureLanTls(): Boolean =
+        mainPrefs.getBoolean(PREF_ALLOW_INSECURE_LAN_TLS, false)   // secure by default
+
+    fun saveAllowInsecureLanTls(enabled: Boolean) {
+        mainPrefs.edit { putBoolean(PREF_ALLOW_INSECURE_LAN_TLS, enabled) }
+    }
     fun getUseCopyButton(): Boolean {
         return mainPrefs.getBoolean(KEY_USE_COPY_BUTTON, false)  // false = Open, true = Copy
     }
@@ -264,7 +362,38 @@ class SharedPreferencesHelper(context: Context) {
             enabled
         )
     }
+    /** null = user chose "Default" → field omitted from the request entirely. */
+    fun getOpenRouterImageAspectRatio(modelId: String): String? =
+        mainPrefs.getString(KEY_OR_IMAGE_ASPECT_RATIO_PREFIX + modelId, null)
 
+    fun saveOpenRouterImageAspectRatio(modelId: String, value: String?) {
+        if (value == null) mainPrefs.edit { remove(KEY_OR_IMAGE_ASPECT_RATIO_PREFIX + modelId) }
+        else mainPrefs.edit { putString(KEY_OR_IMAGE_ASPECT_RATIO_PREFIX + modelId, value) }
+    }
+
+    fun getOpenRouterImageResolution(modelId: String): String? =
+        mainPrefs.getString(KEY_OR_IMAGE_RESOLUTION_PREFIX + modelId, null)
+
+    fun saveOpenRouterImageResolution(modelId: String, value: String?) {
+        if (value == null) mainPrefs.edit { remove(KEY_OR_IMAGE_RESOLUTION_PREFIX + modelId) }
+        else mainPrefs.edit { putString(KEY_OR_IMAGE_RESOLUTION_PREFIX + modelId, value) }
+    }
+
+    fun getOpenRouterImageQuality(modelId: String): String? =
+        mainPrefs.getString(KEY_OR_IMAGE_QUALITY_PREFIX + modelId, null)
+
+    fun saveOpenRouterImageQuality(modelId: String, value: String?) {
+        if (value == null) mainPrefs.edit { remove(KEY_OR_IMAGE_QUALITY_PREFIX + modelId) }
+        else mainPrefs.edit { putString(KEY_OR_IMAGE_QUALITY_PREFIX + modelId, value) }
+    }
+
+    fun getOpenRouterImageOutputFormat(modelId: String): String? =
+        mainPrefs.getString(KEY_OR_IMAGE_FORMAT_PREFIX + modelId, null)
+
+    fun saveOpenRouterImageOutputFormat(modelId: String, value: String?) {
+        if (value == null) mainPrefs.edit { remove(KEY_OR_IMAGE_FORMAT_PREFIX + modelId) }
+        else mainPrefs.edit { putString(KEY_OR_IMAGE_FORMAT_PREFIX + modelId, value) }
+    }
     fun getReasoningEffort(): String = mainPrefs.getString("reasoning_effort", "medium") ?: "medium"
     fun saveReasoningEffort(effort: String) = mainPrefs.edit {
         putString(
@@ -283,6 +412,13 @@ class SharedPreferencesHelper(context: Context) {
     fun getChatMemoryCount(): Int {
         return mainPrefs.getInt(KEY_CHAT_MEMORY_COUNT, Int.MAX_VALUE) // Default to All messages
     }
+    // --- Auto Reader Mode (on new AI message) ---
+    fun getAutoReaderModeOnResponse(): Boolean =
+        mainPrefs.getBoolean(KEY_AUTO_READER_MODE_ON_RESPONSE, false)
+
+    fun saveAutoReaderModeOnResponse(enabled: Boolean) =
+        mainPrefs.edit { putBoolean(KEY_AUTO_READER_MODE_ON_RESPONSE, enabled) }
+
     fun saveDisableWebSearchAfterSend(enabled: Boolean) {
         mainPrefs.edit { putBoolean(KEY_DISABLE_WEB_SEARCH_AFTER_SEND, enabled) }
     }
@@ -291,14 +427,26 @@ class SharedPreferencesHelper(context: Context) {
         // Default to TRUE to preserve current behavior for existing users
         return mainPrefs.getBoolean(KEY_DISABLE_WEB_SEARCH_AFTER_SEND, true)
     }
-    fun getReasoningExclude(): Boolean = mainPrefs.getBoolean("reasoning_exclude", true)  // Default to true (exclude)
+
+    fun getToolApprovalEnabled(): Boolean =
+        mainPrefs.getBoolean(KEY_TOOL_APPROVAL, false)
+
+    fun saveToolApprovalEnabled(enabled: Boolean) {
+        mainPrefs.edit { putBoolean(KEY_TOOL_APPROVAL, enabled) }
+    }
+    fun getReasoningExclude(): Boolean = mainPrefs.getBoolean("reasoning_exclude", false)
     fun saveReasoningExclude(exclude: Boolean) = mainPrefs.edit {
         putBoolean(
             "reasoning_exclude",
             exclude
         )
     }
+    fun isLanTlsNoticeShown(): Boolean =
+        mainPrefs.getBoolean(PREF_LAN_TLS_NOTICE_SHOWN, false)
 
+    fun saveLanTlsNoticeShown(shown: Boolean) {
+        mainPrefs.edit { putBoolean(PREF_LAN_TLS_NOTICE_SHOWN, shown) }
+    }
     fun getReasoningMaxTokens(): Int? = mainPrefs.getInt("reasoning_max_tokens", -1).takeIf { it != -1 }
     fun saveReasoningMaxTokens(tokens: Int?) = mainPrefs.edit {
         putInt(
@@ -327,6 +475,12 @@ class SharedPreferencesHelper(context: Context) {
         mainPrefs.edit { putString(KEY_SORT_ORDER, sortOrder.name) }
     }
     fun getTimeoutMinutes(): Int = mainPrefs.getInt(KEY_TIMEOUT_MINUTES, 5)
+    fun getReadingFocusDimEnabled(): Boolean =
+        mainPrefs.getBoolean(KEY_READING_FOCUS_DIM_ENABLED, false)
+
+    fun saveReadingFocusDimEnabled(enabled: Boolean) {
+        mainPrefs.edit { putBoolean(KEY_READING_FOCUS_DIM_ENABLED, enabled) }
+    }
     fun saveToolsPreference(isEnabled: Boolean) {
         mainPrefs.edit {
             putBoolean(KEY_TOOLS_ENABLED, isEnabled)
@@ -364,6 +518,71 @@ class SharedPreferencesHelper(context: Context) {
             // Optional: You could add a user-facing error (e.g., Toast) here if needed
         }
     }
+    fun isNightMode(context: Context) =
+        (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+                Configuration.UI_MODE_NIGHT_YES
+
+    // --- AI bubble ---
+    fun getAiTextColor(context: Context): Int? = readBubbleColor(context,
+        Companion.KEY_AI_TEXT_DAY,
+        Companion.KEY_AI_TEXT_NIGHT
+    )
+    fun setAiTextColor(context: Context, color: Int) = writeBubbleColor(context,
+        Companion.KEY_AI_TEXT_DAY,
+        Companion.KEY_AI_TEXT_NIGHT, color)
+    fun resetAiTextColor(context: Context) = writeBubbleColor(context,
+        Companion.KEY_AI_TEXT_DAY,
+        Companion.KEY_AI_TEXT_NIGHT,
+        Companion.BUBBLE_COLOR_UNSET
+    )
+    // --- User bubble TEXT color ---
+    fun getUserTextColor(context: Context): Int? =
+        readBubbleColor(context,
+            Companion.KEY_USER_TEXT_DAY,
+            Companion.KEY_USER_TEXT_NIGHT
+        )
+
+    fun setUserTextColor(context: Context, color: Int) =
+        writeBubbleColor(context,
+            Companion.KEY_USER_TEXT_DAY,
+            Companion.KEY_USER_TEXT_NIGHT, color)
+
+    fun resetUserTextColor(context: Context) =
+        writeBubbleColor(context,
+            Companion.KEY_USER_TEXT_DAY,
+            Companion.KEY_USER_TEXT_NIGHT,
+            Companion.BUBBLE_COLOR_UNSET
+        )
+
+    fun getAiBubbleColor(context: Context): Int? =
+        readBubbleColor(context, KEY_AI_DAY, KEY_AI_NIGHT)
+
+    fun setAiBubbleColor(context: Context, color: Int) =
+        writeBubbleColor(context, KEY_AI_DAY, KEY_AI_NIGHT, color)
+
+    fun resetAiBubbleColor(context: Context) =
+        writeBubbleColor(context, KEY_AI_DAY, KEY_AI_NIGHT, BUBBLE_COLOR_UNSET)
+
+    // --- User bubble ---
+    fun getUserBubbleColor(context: Context): Int? =
+        readBubbleColor(context, KEY_USER_DAY, KEY_USER_NIGHT)
+
+    fun setUserBubbleColor(context: Context, color: Int) =
+        writeBubbleColor(context, KEY_USER_DAY, KEY_USER_NIGHT, color)
+
+    fun resetUserBubbleColor(context: Context) =
+        writeBubbleColor(context, KEY_USER_DAY, KEY_USER_NIGHT, BUBBLE_COLOR_UNSET)
+
+    private fun readBubbleColor(context: Context, dayKey: String, nightKey: String): Int? {
+        val key = if (isNightMode(context)) nightKey else dayKey
+        val c = mainPrefs.getInt(key, BUBBLE_COLOR_UNSET)
+        return if (c == BUBBLE_COLOR_UNSET) null else c
+    }
+
+    private fun writeBubbleColor(context: Context, dayKey: String, nightKey: String, value: Int) {
+        val key = if (isNightMode(context)) nightKey else dayKey
+        mainPrefs.edit { putInt(key, value) }
+    }
     fun saveSafFolderUri(uri: String) {
         mainPrefs.edit { putString(SAF_FOLDER_URI, uri) }
     }
@@ -376,13 +595,56 @@ class SharedPreferencesHelper(context: Context) {
         // Notify the listener if it exists
         timeoutListener?.onTimeoutChanged(minutes)
     }
-    fun getScrollProgressEnabled(): Boolean = mainPrefs.getBoolean(KEY_SCROLL_PROGRESS_ENABLED, true)  // 🔥 Default TRUE
+    fun getScrollProgressEnabled(): Boolean = mainPrefs.getBoolean(KEY_SCROLL_PROGRESS_ENABLED, false)
     fun saveScrollProgressEnabled(enabled: Boolean) = mainPrefs.edit {
         putBoolean(KEY_SCROLL_PROGRESS_ENABLED, enabled)
     }
     fun getSortOrder(): SortOrder {
         val sortOrderName = mainPrefs.getString(KEY_SORT_ORDER, SortOrder.ALPHABETICAL.name)
         return SortOrder.valueOf(sortOrderName ?: SortOrder.ALPHABETICAL.name)
+    }
+    // --- AMOLED Mode ---
+    fun isAmoledModeEnabled(): Boolean = mainPrefs.getBoolean(KEY_AMOLED_MODE_ENABLED, false)
+
+    fun setAmoledModeEnabled(enabled: Boolean) = mainPrefs.edit {
+        putBoolean(KEY_AMOLED_MODE_ENABLED, enabled)
+    }
+    fun clearApiKey(alias: String) {
+        apiKeysPrefs.edit {
+            remove("${alias}_encrypted")
+            remove("${alias}_iv")
+        }
+    }
+
+    fun hasApiKey(alias: String): Boolean =
+        apiKeysPrefs.contains("${alias}_encrypted") &&
+                !apiKeysPrefs.getString("${alias}_iv", "").isNullOrBlank()
+    fun saveNotiActionSlot1(value: String) {
+        mainPrefs.edit { putString("noti_action_slot1", value) }
+    }
+    fun getNotiActionSlot1(): String =
+        mainPrefs.getString("noti_action_slot1",
+            NOTI_ACTION_DISMISS
+        ) ?: NOTI_ACTION_DISMISS
+
+    fun saveNotiActionSlot2(value: String) {
+        mainPrefs.edit { putString("noti_action_slot2", value) }
+    }
+    fun getNotiActionSlot2(): String =
+        mainPrefs.getString("noti_action_slot2",
+            NOTI_ACTION_OPEN
+        ) ?: NOTI_ACTION_OPEN
+    fun migrateNotiActionsIfNeeded() {
+        if (!mainPrefs.contains("noti_action_slot1")) {
+            val old1 = if (mainPrefs.getBoolean(KEY_USE_COPY_BUTTON2, false))
+                NOTI_ACTION_COPY else NOTI_ACTION_DISMISS   // old default was Dismiss
+            mainPrefs.edit { putString("noti_action_slot1", old1) }
+        }
+        if (!mainPrefs.contains("noti_action_slot2")) {
+            val old2 = if (mainPrefs.getBoolean(KEY_USE_COPY_BUTTON, false))
+                NOTI_ACTION_COPY else NOTI_ACTION_OPEN      // old default was Open
+            mainPrefs.edit { putString("noti_action_slot2", old2) }
+        }
     }
     fun getUseCopyButton2(): Boolean {
         return mainPrefs.getBoolean(KEY_USE_COPY_BUTTON2, false)  // false = Dismiss, true = Copy
@@ -559,7 +821,10 @@ class SharedPreferencesHelper(context: Context) {
     fun saveWatermarkSttEnabled(enabled: Boolean) {
         mainPrefs.edit { putBoolean(KEY_WATERMARK_STT_ENABLED, enabled) }
     }
+    fun getPreferFullscreenChat(): Boolean = mainPrefs.getBoolean(KEY_PREFER_FULLSCREEN_CHAT, false)
 
+    fun savePreferFullscreenChat(enabled: Boolean) =
+        mainPrefs.edit { putBoolean(KEY_PREFER_FULLSCREEN_CHAT, enabled) }
     fun getKeepScreenOnPreference(): Boolean {
         return mainPrefs.getBoolean(KEY_KEEP_SCREEN_ON, false)
     }
@@ -594,11 +859,7 @@ class SharedPreferencesHelper(context: Context) {
 
     fun saveBotPickerSourceFilter(source: String) = mainPrefs.edit { putString("bot_picker_source_filter", source) }
     fun getBotPickerSourceFilter(): String = mainPrefs.getString("bot_picker_source_filter", "ALL") ?: "ALL"
-    fun getGeminiAspectRatio(): String? = mainPrefs.getString("gemini_aspect_ratio", null)
 
-    fun saveGeminiAspectRatio(ratio: String) {
-        mainPrefs.edit { putString("gemini_aspect_ratio", ratio) }
-    }
     // --- API Key Management ---
 
     fun saveApiKey(alias: String, apiKey: String) {
@@ -704,6 +965,12 @@ class SharedPreferencesHelper(context: Context) {
     fun getPreferenceModel(): String? {
         return mainPrefs.getString(KEY_MODEL_VALE, "mistralai/mistral-medium-3")
     }
+    fun getMaxTokensEnabled(): Boolean =
+        mainPrefs.getBoolean(MAX_TOKENS_ENABLED, true) // default ON = current behavior
+
+    fun saveMaxTokensEnabled(enabled: Boolean) {
+        mainPrefs.edit { putBoolean(MAX_TOKENS_ENABLED, enabled) }
+    }
     fun saveMaxTokens(value: String) {
         mainPrefs.edit(commit = true) {
             putString(KEY_MAX_TOKENS, value)
@@ -730,21 +997,32 @@ class SharedPreferencesHelper(context: Context) {
     fun seedDefaultModelsIfNeeded() {
         if (!mainPrefs.getBoolean(KEY_DEFAULT_MODELS_SEEDED, false)) {
             val defaultModels = listOf(
-                LlmModel("OpenAI: ChatGPT-4o", "openai/chatgpt-4o-latest", true),
-                LlmModel("MoonshotAI: Kimi K2", "moonshotai/kimi-k2", false),
-                LlmModel("xAI: Grok 3", "x-ai/grok-3", false),
-                LlmModel("Mistral: Mistral Medium 3", "mistralai/mistral-medium-3", true),
-                LlmModel("Deepseek: R1 0528", "deepseek/deepseek-r1-0528", false),
-                LlmModel("Deepseek: V3 0324", "deepseek/deepseek-chat-v3-0324", false),
-                LlmModel("Qwen: Qwen3 235B A22B Instruct 2507", "qwen/qwen3-235b-a22b-2507", false),
-                LlmModel("Baidu: ERNIE 4.5 300B A47B", "baidu/ernie-4.5-300b-a47b", false),
-                LlmModel("Google: Gemini 2.5 Flash", "google/gemini-2.5-flash", true),
-                LlmModel("Google: Gemini 2.5 Pro", "google/gemini-2.5-pro", true),
-                LlmModel("xAI: Grok 4", "x-ai/grok-4", true),
-                LlmModel("OpenAI: GPT-4.1", "openai/gpt-4.1", true),
-                LlmModel("Anthropic: Claude Sonnet 4", "anthropic/claude-sonnet-4", true),
-                LlmModel("Perplexity: Sonar Pro", "perplexity/sonar-pro", false)
+                LlmModel(
+                    displayName = "xAI: Grok Latest",
+                    apiIdentifier = "~x-ai/grok-latest",
+                    isVisionCapable = true,          // input_modalities: text, image, file
+                    isReasoningCapable = true,
+                    reasoningEfforts = listOf("xhigh", "high", "medium", "low"),
+                    reasoningDefaultEffort = "high",
+                    reasoningMandatory = true        // reasoning.mandatory: true
+                ),
+                LlmModel(
+                    displayName = "Z.ai: GLM Latest",
+                    apiIdentifier = "~z-ai/glm-latest",
+                    isVisionCapable = false,         // text-only input
+                    isReasoningCapable = true,
+                    reasoningEfforts = listOf("max", "high", "low"),
+                    reasoningDefaultEffort = "max",
+                    reasoningMandatory = true
+                ),
+                LlmModel(
+                    displayName = "Perplexity: Sonar",
+                    apiIdentifier = "perplexity/sonar",
+                    isVisionCapable = true            // input_modalities: text, image
+                    // no reasoning fields — supported_parameters has no "reasoning"/"reasoning_effort"
+                )
             )
+
             val customModels = getCustomModels()
             customModels.addAll(defaultModels)
             saveCustomModels(customModels)

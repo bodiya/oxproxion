@@ -1,20 +1,25 @@
 package io.github.stardomains3.oxproxion
 
 import android.animation.ObjectAnimator
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
+import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Environment
 import android.os.StrictMode
+import android.text.SpannableString
+import android.text.Spanned
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import android.widget.HorizontalScrollView
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.PopupMenu
@@ -22,6 +27,7 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.constraintlayout.widget.ConstraintLayout
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.core.net.toUri
 import androidx.recyclerview.widget.RecyclerView
 import coil.ImageLoader
@@ -45,9 +51,10 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
 import java.util.Locale
+import kotlin.time.Duration.Companion.milliseconds
 
 class ChatAdapter(
-    private val scope: CoroutineScope,
+    private val scope: CoroutineScope, // <--- 1. REQUIRED: Pass viewLifecycleOwner.lifecycleScope here
     private val markwon: Markwon,
     private val onSpeakText: (String, Int) -> Unit,
     private val onSynthesizeToWavFile: (String, Int) -> Unit,
@@ -63,234 +70,66 @@ class ChatAdapter(
     private val onSaveText: (Int, String) -> Unit,
     private val onCollapse: () -> Unit,
     private val onSaveAsFile: (String) -> Unit,
-    private val onPreviewHtml: (String) -> Unit
+    private val onPreviewHtml: (String) -> Unit,
+    private val onReadingMode: (Int) -> Unit
 
 ) : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
+    private var isReaderMode = false
+    private var focusedPosition: Int? = null
+    private var customAiColor: Int? = null
+    private var customUserColor: Int? = null
+    private var bubbleColorsLoaded = false
+    private var customAiTextColor: Int? = null
+    private var customUserTextColor: Int? = null
 
-    // --- STATE & CACHE ---
-    // Changed to Map to use stable keys (content hash) instead of unstable positions
     private val collapsedStates = mutableMapOf<String, Boolean>()
-    // The "Baked" Cache for Markdown CharSequences
-    private val renderCache = HashMap<FlexibleMessage, CharSequence>()
+    private data class CachedRender(
+        val textSizePx: Float,
+        val textColor: Int,
+        val maxWidthPx: Int,
+        val content: Spanned
+    )
+
+    private val renderCache = HashMap<FlexibleMessage, CachedRender>()
 
     private val noCopyFactory = NoCopySpannableFactory.getInstance()
     var isSpeaking = false
     var currentSpeakingPosition = -1
     private var currentTypeface: Typeface = Typeface.DEFAULT
-
-    // OPTIMIZATION: Conflated Channel for throttling updates
-    private val updateChannel = Channel<FlexibleMessage>(Channel.CONFLATED)
     private val messages = mutableListOf<FlexibleMessage>()
     private var isUserApplyingEdit: Boolean = false
     private var editTargetPosition: Int = -1
     private var currentFontScale: Int = 100
+
+    // 2. OPTIMIZATION: Conflated Channel for throttling
+    private val updateChannel = Channel<FlexibleMessage>(Channel.CONFLATED)
+
+    fun setReaderModeUi(enabled: Boolean) {
+        if (isReaderMode == enabled) return
+        isReaderMode = enabled
+        notifyDataSetChanged()   // rebind everything so buttons hide/show
+    }
+    fun setReaderFocus(position: Int?) {
+        if (focusedPosition == position) return
+        focusedPosition = position
+        notifyDataSetChanged()   // rebind so alphas update
+    }
+
+
     init {
-        // OPTIMIZATION: Consumer loop
+        // 3. OPTIMIZATION: Consumer loop
         scope.launch(Dispatchers.Main) {
             for (newMessage in updateChannel) {
                 if (messages.isNotEmpty()) {
                     messages[messages.size - 1] = newMessage
-                    // Send "STREAMING" payload to update ONLY text (avoids full re-bind)
+                    // Send "STREAMING" payload to avoid full re-bind
                     notifyItemChanged(messages.size - 1, "STREAMING")
                 }
-                // Throttle updates to ~20fps (50ms)
-                delay(50)
+                // Throttle updates to ~20fps
+                delay(50.milliseconds)
             }
         }
     }
-
-    // --- PUBLIC METHODS ---
-
-    fun clearCache() {
-        renderCache.clear()
-        collapsedStates.clear()
-    }
-    fun getLatestPlainText(): String? {
-        return messages.lastOrNull()?.let { getMessageText(it.content) }
-    }
-
-    fun updateTtsState(speaking: Boolean, position: Int) {
-        isSpeaking = speaking
-        currentSpeakingPosition = position
-    }
-
-    fun updateFont(newTypeface: Typeface?) {
-        currentTypeface = newTypeface ?: Typeface.DEFAULT
-        notifyDataSetChanged()
-    }
-
-    fun finalizeStreaming() {
-        scope.launch(Dispatchers.Main) {
-            delay(100)
-            if (messages.isNotEmpty()) {
-                val lastIndex = messages.size - 1
-                val message = messages[lastIndex]
-
-                // OPTIMIZATION:
-                // 1. Force the heavy calculation (Regex + Markdown) NOW.
-                // This populates the renderCache[message] with the fixed table spacing.
-                getPreRenderedContent(message)
-
-                // 2. Notify the view.
-                // When onBindViewHolder runs, it will call getPreRenderedContent,
-                // find the data we just cached, and skip the heavy work.
-                notifyItemChanged(lastIndex)
-            }
-        }
-    }
-
-    fun setMessages(newMessages: List<FlexibleMessage>) {
-        if (isUserApplyingEdit) {
-            applyEditUpdate(newMessages)
-            return // Stop here, don't run the rest
-        }
-        // Clear cache if loading a fresh list or switching chats
-        if (newMessages.isEmpty() || (messages.isEmpty() && newMessages.isNotEmpty())) {
-            renderCache.clear()
-        }
-
-        if (newMessages.isEmpty()) {
-            messages.clear()
-            notifyDataSetChanged()
-            return
-        }
-
-        // PERFECT CASE: Only 1 new message added
-        if (messages.size == newMessages.size - 1 &&
-            messages == newMessages.dropLast(1)) {
-            addMessage(newMessages.last())
-            return
-        }
-
-        // STREAMING CASE: Same size, only last message content changed
-        if (messages.size == newMessages.size &&
-            messages.dropLast(1) == newMessages.dropLast(1)) {
-            updateLastMessage(newMessages.last())
-            return
-        }
-
-        // Fallback: Full refresh
-        messages.clear()
-        messages.addAll(newMessages)
-        notifyDataSetChanged()
-    }
-
-    fun addMessage(message: FlexibleMessage) {
-        messages.add(message)
-        notifyItemInserted(messages.size - 1)
-    }
-    private fun applyEditUpdate(newMessages: List<FlexibleMessage>) {
-        // 3. Use the stored position directly (Fast!)
-        val index = editTargetPosition
-        // Safety check: ensure index is valid
-        if (index != -1 && index < messages.size && index < newMessages.size) {
-            val oldMsg = messages[index]
-
-            // 4. Clear cache
-            renderCache.remove(oldMsg)
-
-            // 5. Update list
-            messages[index] = newMessages[index]
-
-            // 6. Notify
-            notifyItemChanged(index)
-        }
-        // 7. Reset BOTH flags
-        isUserApplyingEdit = false
-        editTargetPosition = -1
-    }
-    fun removeLastMessage() {
-        if (messages.isNotEmpty()) {
-            val lastIndex = messages.size - 1
-            messages.removeAt(lastIndex)
-            notifyItemRemoved(lastIndex)
-        }
-    }
-
-    fun updateLastMessage(newMessage: FlexibleMessage) {
-        if (messages.isNotEmpty()) {
-            val oldMessage = messages.last()
-            renderCache.remove(oldMessage) // Invalidate cache for the streaming message
-        }
-        updateChannel.trySend(newMessage)
-    }
-
-    // --- DATA HELPERS ---
-    fun flagEditUpdate(position: Int) {
-        isUserApplyingEdit = true
-        editTargetPosition = position
-    }
-    fun updateFontSize(scalePercent: Int) {
-        currentFontScale = scalePercent.coerceIn(50, 200) // clamp 50%-200%
-        notifyDataSetChanged()
-    }
-    private fun getMessageText(content: JsonElement): String {
-        if (content is JsonPrimitive) return content.content
-        if (content is JsonArray) {
-            return content.firstNotNullOfOrNull { item ->
-                (item as? JsonObject)?.takeIf { it["type"]?.jsonPrimitive?.contentOrNull == "text" }?.get("text")?.jsonPrimitive?.content
-            } ?: ""
-        }
-        return ""
-    }
-
-    private fun getImageBase64(content: JsonElement): String? {
-        if (content is JsonArray) {
-            return content.firstNotNullOfOrNull { item ->
-                (item as? JsonObject)?.takeIf { it["type"]?.jsonPrimitive?.contentOrNull == "image_url" }?.get("image_url")?.jsonObject?.get("url")?.jsonPrimitive?.content?.substringAfter(",")
-            }
-        }
-        return null
-    }
-
-    // --- OPTIMIZED BAKING FUNCTION ---
-    private fun getPreRenderedContent(message: FlexibleMessage): CharSequence {
-        // 1. Check Cache
-        if (renderCache.containsKey(message)) {
-            return renderCache[message]!!
-        }
-
-        // 2. Extract Text (JSON Logic)
-        val text = if (message.role == "assistant" && message.toolCalls != null && getMessageText(message.content).isBlank()) {
-            // Show a clean, formatted indicator of what tool was used
-            "🔧 **Tool Used:** ${message.toolCalls.map { it.function.name }.distinct().joinToString()}"
-        } else {
-            getMessageText(message.content)
-        }
-
-        val reasoningText = message.reasoning?.let { "\n\n$it" } ?: ""
-        val rawText = reasoningText + text
-
-        // 3. Run Regex (Expensive)
-        val fullText = ensureTableSpacing(rawText)
-
-        // 4. Render Markdown with Safety (Expensive)
-        val renderedContent = try {
-            markwon.toMarkdown(fullText)
-        } catch (e: RuntimeException) {
-            // 5. Prism4j Crash Handler
-            if (e.message?.contains("Prism4j") == true || e.message?.contains("entry nodes") == true) {
-                fullText // Fallback: Return the plain text
-            } else {
-                throw e
-            }
-        }
-
-        // 6. Save to Cache
-        renderCache[message] = renderedContent
-
-        return renderedContent
-    }
-
-    private fun ensureTableSpacing(md: String): String {
-        val pattern = Regex(
-            """(^[\t >]*([-+*]|\d+\.)\s+(?:\\\$\\\[ ?[ xX]?\\]\\\s+)?[^\n]*)\n(?=\|)""",
-            RegexOption.MULTILINE
-        )
-        return md.replace(pattern) { "${it.value}\n\n" }
-    }
-
-    // --- VIEW HOLDER LOGIC ---
 
     companion object {
         const val VIEW_TYPE_USER = 1
@@ -311,6 +150,256 @@ class ChatAdapter(
         private const val EXPORT_PREVIEW_HTML_BLOCK = 10
     }
 
+    // --- DATA HELPERS ---
+    fun flagEditUpdate(position: Int) {
+        isUserApplyingEdit = true
+        editTargetPosition = position
+    }
+    fun updateFontSize(scalePercent: Int) {
+        currentFontScale = scalePercent.coerceIn(50, 200) // clamp 50%-200%
+        notifyDataSetChanged()
+    }
+    private fun getMessageText(content: JsonElement): String {
+        if (content is JsonPrimitive) return content.content
+        if (content is JsonArray) {
+            return content.firstNotNullOfOrNull { item ->
+                (item as? JsonObject)?.takeIf { it["type"]?.jsonPrimitive?.contentOrNull == "text" }?.get("text")?.jsonPrimitive?.content
+            } ?: ""
+        }
+        return ""
+    }
+    private fun getImageDataUrl(content: JsonElement): String? {
+        if (content is JsonArray) {
+            return content.firstNotNullOfOrNull { item ->
+                (item as? JsonObject)?.takeIf { it["type"]?.jsonPrimitive?.contentOrNull == "image_url" }
+                    ?.get("image_url")?.jsonObject?.get("url")?.jsonPrimitive?.content
+            }
+        }
+        return null
+    }
+
+    private fun getImageBase64(content: JsonElement): String? {
+        if (content is JsonArray) {
+            return content.firstNotNullOfOrNull { item ->
+                (item as? JsonObject)?.takeIf { it["type"]?.jsonPrimitive?.contentOrNull == "image_url" }?.get("image_url")?.jsonObject?.get("url")?.jsonPrimitive?.content?.substringAfter(",")
+            }
+        }
+        return null
+    }
+    private fun renderMarkdown(
+        rawText: String,
+        textView: TextView
+    ): Spanned {
+        return try {
+            LatexPreprocessor.render(markwon, rawText, textView)
+        } catch (e: RuntimeException) {
+            if (e.message?.contains("Prism4j") == true ||
+                e.message?.contains("entry nodes") == true
+            ) {
+                SpannableString(rawText)
+            } else {
+                throw e
+            }
+        }
+    }
+
+    private fun setRenderedMarkdown(
+        textView: TextView,
+        rawText: String
+    ) {
+        markwon.setParsedMarkdown(
+            textView,
+            renderMarkdown(rawText, textView)
+        )
+    }
+
+    private fun getPreRenderedContent(
+        message: FlexibleMessage,
+        textView: TextView
+    ): Spanned {
+        val style = LatexPreprocessor.styleFor(textView)
+
+        renderCache[message]?.let { cached ->
+            if (cached.textSizePx == style.textSizePx &&
+                cached.textColor == style.textColor &&
+                cached.maxWidthPx == style.maxWidthPx
+            ) {
+                return cached.content
+            }
+        }
+
+        val text =
+            if (message.role == "assistant" &&
+                message.toolCalls != null &&
+                getMessageText(message.content).isBlank()
+            ) {
+                "🔧 **Tool Used:** ${
+                    message.toolCalls
+                        .map { it.function.name }
+                        .distinct()
+                        .joinToString()
+                }"
+            } else {
+                getMessageText(message.content)
+            }
+
+        val rendered = renderMarkdown(text, textView)
+
+        renderCache[message] = CachedRender(
+            textSizePx = style.textSizePx,
+            textColor = style.textColor,
+            maxWidthPx = style.maxWidthPx,
+            content = rendered
+        )
+
+        return rendered
+    }
+
+
+
+    /*private fun ensureTableSpacing(md: String): String {
+        val pattern = Regex(
+            """(^[\t >]*([-+*]|\d+\.)\s+(?:\\\$\\\[ ?[ xX]?\\]\\\s+)?[^\n]*)\n(?=\|)""",
+            RegexOption.MULTILINE
+        )
+        return md.replace(pattern) { "${it.value}\n\n" }
+    }*/
+    fun clearCache() {
+        renderCache.clear()
+        collapsedStates.clear()
+    }
+    fun getLatestPlainText(): String? {
+        return messages.lastOrNull()?.let { getMessageText(it.content) }
+    }
+
+    /*  ANDROID STUDIO gives issues with this but never had prob. grok 4.1 said above it good private fun ensureTableSpacing(md: String): String {
+         // Detect any list marker (unordered, ordered, task) followed by a table start
+         val pattern = Regex("""(^[\t >]*([-+*]|\d+\.)\s+(?:$$[ xX]$$\s+)?[^\n]*)\n(?=\|)""")
+         return md.replace(pattern) { matchResult ->
+             "${matchResult.value}\n\n"
+         }
+     }*/
+
+    /* old works keep lumo gave above as improvement private fun ensureTableSpacing(markdown: String): String {
+        val pattern = Regex("([^\\n])\\n(\\s*\\|.*\\|\\n)(\\s*\\|[\\s:-]+\\|)")
+        return markdown.replace(pattern, "$1\n\n$2$3")
+    }*/
+
+    // --- PUBLIC METHODS ---
+
+    fun updateTtsState(speaking: Boolean, position: Int) {
+        isSpeaking = speaking
+        currentSpeakingPosition = position
+    }
+
+    fun updateFont(newTypeface: Typeface?) {
+        currentTypeface = newTypeface ?: Typeface.DEFAULT
+        notifyDataSetChanged()
+    }
+
+    fun finalizeStreaming() {
+        scope.launch(Dispatchers.Main) {
+            delay(100.milliseconds)
+
+            if (messages.isNotEmpty()) {
+                // The full bind performs and caches the final Markdown/LaTeX render.
+                notifyItemChanged(messages.lastIndex)
+            }
+        }
+    }
+
+    fun setMessages(newMessages: List<FlexibleMessage>) {
+        if (isUserApplyingEdit) {
+            applyEditUpdate(newMessages)
+            return // Stop here, don't run the rest
+        }
+        if (newMessages.isEmpty() || (messages.isEmpty() && newMessages.isNotEmpty())) {
+            renderCache.clear()
+        }
+
+        if (newMessages.isEmpty()) {
+            messages.clear()
+            notifyDataSetChanged()
+            return
+        }
+
+        // Case 1: PERFECT - Only 1 new message added
+        if (messages.size == newMessages.size - 1 &&
+            messages == newMessages.dropLast(1)) {
+            addMessage(newMessages.last())
+            return
+        }
+
+        // Case 2: STREAMING - Same size, only last message content changed
+        if (messages.size == newMessages.size &&
+            messages.dropLast(1) == newMessages.dropLast(1)) {
+            updateLastMessage(newMessages.last())
+            return
+        }
+
+        // Fallback: Full refresh
+        messages.clear()
+        messages.addAll(newMessages)
+        notifyDataSetChanged()
+    }
+
+    fun addMessage(message: FlexibleMessage) {
+        messages.add(message)
+        notifyItemInserted(messages.size - 1)
+    }
+    private fun applyEditUpdate(newMessages: List<FlexibleMessage>) {
+        // 3. Use the stored position directly (Fast!)
+        val index = editTargetPosition
+
+        // Safety check: ensure index is valid
+        if (index != -1 && index < messages.size && index < newMessages.size) {
+            val oldMsg = messages[index]
+
+            // 4. Clear cache
+            renderCache.remove(oldMsg)
+
+            // 5. Update list
+            messages[index] = newMessages[index]
+
+            // 6. Notify
+            notifyItemChanged(index)
+        }
+
+        // 4. Reset the flag
+        isUserApplyingEdit = false
+        editTargetPosition = -1
+    }
+    fun removeLastMessage() {
+        if (messages.isNotEmpty()) {
+            val lastIndex = messages.size - 1
+            messages.removeAt(lastIndex)
+            notifyItemRemoved(lastIndex)
+        }
+    }
+
+    // 4. OPTIMIZATION: Send to channel instead of direct update
+    fun updateLastMessage(newMessage: FlexibleMessage) {
+        if (messages.isNotEmpty()) {
+            val oldMessage = messages.last()
+            renderCache.remove(oldMessage)
+        }
+        updateChannel.trySend(newMessage)
+
+    }
+
+    // --- VIEW HOLDER LOGIC ---
+
+    /*override fun getItemViewType(position: Int): Int {
+        val message = messages[position]
+        return when (message.role) {
+            "user" -> VIEW_TYPE_USER
+            "assistant" -> {
+                val content = (message.content as? JsonPrimitive)?.content ?: ""
+                if (content == "working...") VIEW_TYPE_THINKING else VIEW_TYPE_ASSISTANT
+            }
+            else -> VIEW_TYPE_ASSISTANT
+        }
+    }*/
     override fun getItemViewType(position: Int): Int {
         val message = messages[position]
 
@@ -345,9 +434,11 @@ class ChatAdapter(
                 view.findViewById<TextView>(R.id.messageTextView)
                     .setSpannableFactory(noCopyFactory)
                 UserViewHolder(view, markwon)
+                //UserViewHolder(view, markwon)
             }
             else -> {
                 val view = inflater.inflate(R.layout.item_message_ai, parent, false)
+                // AssistantViewHolder(view, markwon, onSpeakText, onSynthesizeToWavFile)
                 view.findViewById<TextView>(R.id.messageTextView)
                     .setSpannableFactory(noCopyFactory)
                 AssistantViewHolder(view, markwon, onSpeakText, onSynthesizeToWavFile)
@@ -355,22 +446,27 @@ class ChatAdapter(
         }
     }
 
+    // 5. OPTIMIZATION: Intercept Payloads for partial updates
     override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int, payloads: MutableList<Any>) {
         if (payloads.isNotEmpty()) {
+            // If we are just streaming text, perform a lightweight update
             if (payloads.first() == "STREAMING" && holder is AssistantViewHolder) {
                 holder.bindTextOnly(messages[position])
                 return
             }
         }
+        // Otherwise do the heavy lifting
         super.onBindViewHolder(holder, position, payloads)
     }
 
     override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
+        holder.itemView.alpha = if (focusedPosition == null || focusedPosition == position) 1f else 0.0f
+
         val message = messages[position]
         var contentText = getMessageText(message.content)
 
         if (message.role == "assistant" && message.toolCalls != null && contentText.isBlank()) {
-            contentText = "🔧 **Tool Used:** ${message.toolCalls.map { it.function.name }.distinct().joinToString()}"
+            contentText = "🔧 **Tool Used:**  ${message.toolCalls.map { it.function.name }.distinct().joinToString()}"
         }
 
         when (holder) {
@@ -383,6 +479,7 @@ class ChatAdapter(
 
     override fun onViewRecycled(holder: RecyclerView.ViewHolder) {
         super.onViewRecycled(holder)
+        holder.itemView.alpha = 1f
         if (holder is AssistantViewHolder) holder.stopPulse()
     }
 
@@ -391,20 +488,32 @@ class ChatAdapter(
     inner class UserViewHolder(itemView: View, private val markwon: Markwon) : RecyclerView.ViewHolder(itemView) {
         private val messageTextView: TextView = itemView.findViewById(R.id.messageTextView)
         private val copyButtonuser: ImageButton = itemView.findViewById(R.id.copyButtonuser)
+        private val readingModeButton: ImageButton = itemView.findViewById(R.id.readingModeButton)
+        private val buttonScrollView: HorizontalScrollView = itemView.findViewById(R.id.buttonScrollView)
         private val resendButton: ImageButton = itemView.findViewById(R.id.resendButton)
+        val bubbleContainer: ConstraintLayout = itemView.findViewById(R.id.messageContainer)
         private val editButton: ImageButton = itemView.findViewById(R.id.editButton)
         private val imageView: ImageView = itemView.findViewById(R.id.userImageView)
         private val deleteButton: ImageButton = itemView.findViewById(R.id.deleteButton)
         private val collapseToggleButton: ImageButton = itemView.findViewById(R.id.collapseToggleButton)
 
+
         fun bind(message: FlexibleMessage) {
+            ensureBubbleColors(itemView.context)
+            messageTextView.setTextColor(customUserTextColor ?: resolveTextColorPrimary(itemView.context))
+            buttonScrollView.visibility = if (isReaderMode) View.GONE else View.VISIBLE
             messageTextView.textSize = 16f * currentFontScale / 100f
             messageTextView.typeface = currentTypeface
+
             val rawUserContent = getMessageText(message.content)
+
             val pos = bindingAdapterPosition
             collapseToggleButton.visibility = View.GONE
 
             if (pos >= 0 && message.role == "user") {
+                val c = customUserColor
+                if (c != null) bubbleContainer.background = bubbleDrawable(itemView.context, c)
+                else bubbleContainer.setBackgroundResource(R.drawable.bg_user_message)
                 val displayMetrics = itemView.resources.displayMetrics
                 val screenWidthDp = displayMetrics.widthPixels / displayMetrics.density
                 val isTablet = screenWidthDp >= 600
@@ -416,32 +525,26 @@ class ChatAdapter(
                 val isLongMessage = rawLines > MAX_LINES_THRESHOLD || charLength > MAX_CHARS_THRESHOLD
 
                 if (isLongMessage) {
-                    // Use stable key (content hash) instead of position
-                    val msgKey = rawUserContent.hashCode().toString()
-                    val isCollapsed = collapsedStates.getOrDefault(msgKey, true)
-
+                    val msgKey = rawUserContent.hashCode().toString() // Stable!
+                    val isCollapsed = collapsedStates.getOrDefault(msgKey, true)  // User: collapsed
                     val displayContent = if (isCollapsed) {
                         if (charLength > MAX_CHARS_THRESHOLD) {
+                            // Char-truncate (paragraphs) + word-break
                             val cutOffIndex =
                                 rawUserContent.take(MAX_CHARS_THRESHOLD).lastIndexOf(' ')
                             val safeIndex = if (cutOffIndex > 0) cutOffIndex else MAX_CHARS_THRESHOLD
                             rawUserContent.take(safeIndex) + "...(continued)"
                         } else {
+                            // Line-truncate (lists/code)
                             rawUserContent.lines().take(MAX_LINES_THRESHOLD).joinToString("\n") + "\n\n**...(continued)**"
                         }
                     } else {
                         rawUserContent
                     }
 
-                    try {
-                        markwon.setMarkdown(messageTextView, displayContent)
-                    } catch (e: RuntimeException) {
-                        if (e.message?.contains("Prism4j") == true || e.message?.contains("entry nodes") == true) {
-                            messageTextView.text = displayContent
-                        } else {
-                            throw e
-                        }
-                    }
+                    // YOUR original try-catch (Prism4j-safe!)
+                    setRenderedMarkdown(messageTextView, displayContent)
+
 
                     collapseToggleButton.visibility = View.VISIBLE
                     collapseToggleButton.setImageResource(
@@ -449,33 +552,22 @@ class ChatAdapter(
                     )
                     collapseToggleButton.setOnClickListener {
                         collapsedStates[msgKey] = !isCollapsed
-                        this@ChatAdapter.notifyItemChanged(pos)
+                        this@ChatAdapter.notifyItemChanged(bindingAdapterPosition)
                         onCollapse()
                     }
                 } else {
-                    try {
-                        markwon.setMarkdown(messageTextView, rawUserContent)
-                    } catch (e: RuntimeException) {
-                        if (e.message?.contains("Prism4j") == true || e.message?.contains("entry nodes") == true) {
-                            messageTextView.text = rawUserContent
-                        } else {
-                            throw e
-                        }
-                    }
+                    // Short: full Markwon
+                    setRenderedMarkdown(messageTextView, rawUserContent)
+
                 }
             } else {
-                try {
-                    markwon.setMarkdown(messageTextView, rawUserContent)
-                } catch (e: RuntimeException) {
-                    if (e.message?.contains("Prism4j") == true || e.message?.contains("entry nodes") == true) {
-                        messageTextView.text = rawUserContent
-                    } else {
-                        throw e
-                    }
-                }
+                // Non-user: full
+                setRenderedMarkdown(messageTextView, rawUserContent)
+
             }
 
-            // ... (Image and Button logic) ...
+            // Preview: prefer Coil with the cheap content:// URI when available,
+            // otherwise decode from base64 in content.
             val imageUriStr = message.imageUri
             if (!imageUriStr.isNullOrEmpty()) {
                 try {
@@ -486,33 +578,20 @@ class ChatAdapter(
                         .build()
                     ImageLoader(itemView.context).enqueue(request)
                     imageView.visibility = View.VISIBLE
-                    imageView.setOnClickListener {
-                        try {
-                            val intent = Intent(Intent.ACTION_VIEW).apply {
-                                setDataAndType(userImageUri, "image/*")
-                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                            }
-                            itemView.context.startActivity(intent)
-                        } catch (e: Exception) {
-                            Toast.makeText(itemView.context, "Could not open image", Toast.LENGTH_SHORT).show()
-                        }
-                    }
                 } catch (e: Exception) {
-                    val base64 = getImageBase64(message.content)
-                    if (base64 != null) {
-                        val bytes = android.util.Base64.decode(base64, android.util.Base64.DEFAULT)
-                        val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                        imageView.setImageBitmap(bitmap)
-                        imageView.visibility = View.VISIBLE
-                    } else {
-                        imageView.visibility = View.GONE
-                    }
+                    showImageFromBase64(message)
                 }
             } else {
-                imageView.visibility = View.GONE
+                showImageFromBase64(message)
             }
 
-            copyButtonuser.setOnClickListener {
+            // Tap-to-open: ALWAYS via FileProvider (uniform, works for
+            // fresh sends AND restored chats, avoids other apps'
+            // content:// handling bugs)
+            imageView.setOnClickListener { openImageInExternalViewer(message) }
+
+
+            copyButtonuser.setOnClickListener { //rawUserContent
                 val clipboard = itemView.context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 val clip = ClipData.newPlainText("Copied Text", rawUserContent)
                 clipboard.setPrimaryClip(clip)
@@ -524,6 +603,10 @@ class ChatAdapter(
                 Toast.makeText(itemView.context, "Raw Markdown copied to clipboard", Toast.LENGTH_SHORT).show()
                 true
             }
+            readingModeButton.setOnClickListener { onReadingMode(bindingAdapterPosition) }
+
+
+
             editButton.setOnClickListener {
                 if (rawUserContent.isNotBlank()) {
                     onEditMessage(bindingAdapterPosition, rawUserContent)
@@ -536,7 +619,61 @@ class ChatAdapter(
                 onDeleteMessage(bindingAdapterPosition)
             }
         }
+
+        private fun openImageInExternalViewer(message: FlexibleMessage) {
+            try {
+                val dataUrl = getImageDataUrl(message.content) ?: return
+                val mime = dataUrl.substringAfter("data:")
+                    .substringBefore(";")
+                    .ifBlank { "image/png" }
+                val base64 = dataUrl.substringAfter(",")
+                val bytes = android.util.Base64.decode(base64, android.util.Base64.DEFAULT)
+
+                val ext = when (mime) {
+                    "image/jpeg" -> "jpg"
+                    "image/webp" -> "webp"
+                    else -> "png"
+                }
+                val file = File(itemView.context.cacheDir, "view_${System.currentTimeMillis()}.$ext")
+                file.writeBytes(bytes)
+
+                val fileUri = FileProvider.getUriForFile(
+                    itemView.context,
+                    "${itemView.context.packageName}.fileprovider",
+                    file
+                )
+
+                val intent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(fileUri, mime)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                itemView.context.startActivity(intent)
+            } catch (e: Exception) {
+                Toast.makeText(itemView.context, "Could not open image", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+
+
+        private fun showImageFromBase64(message: FlexibleMessage) {
+            val base64 = getImageBase64(message.content)
+            if (base64 != null) {
+                try {
+                    val bytes = android.util.Base64.decode(base64, android.util.Base64.DEFAULT)
+                    val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                    imageView.setImageBitmap(bitmap)
+                    imageView.visibility = View.VISIBLE
+                } catch (e: Exception) {
+                    imageView.visibility = View.GONE
+                }
+            } else {
+                imageView.visibility = View.GONE
+            }
+        }
+
     }
+
 
     inner class AssistantViewHolder(
         itemView: View,
@@ -544,6 +681,13 @@ class ChatAdapter(
         private val onSpeakText: (String, Int) -> Unit,
         private val onSynthesizeToWavFile: (String, Int) -> Unit
     ) : RecyclerView.ViewHolder(itemView) {
+        private val readingModeButton: ImageButton = itemView.findViewById(R.id.readingModeButton)
+        private val buttonScrollView: HorizontalScrollView = itemView.findViewById(R.id.buttonScrollView)
+        private val reasoningContainer: ConstraintLayout = itemView.findViewById(R.id.reasoningContainer)
+        private val reasoningTextView: TextView = itemView.findViewById(R.id.reasoningTextView)
+        private val reasoningToggleButton: ImageButton = itemView.findViewById(R.id.reasoningToggleButton)
+        private val reasoningCopyButton: ImageButton = itemView.findViewById(R.id.reasoningCopyButton)
+        private val reasoningHeader: TextView = itemView.findViewById(R.id.reasoningHeader)
 
         private val messageTextView: TextView = itemView.findViewById(R.id.messageTextView)
         private val copyButton: ImageButton = itemView.findViewById(R.id.copyButton)
@@ -557,28 +701,53 @@ class ChatAdapter(
         private val collapseToggleButton: ImageButton = itemView.findViewById(R.id.collapseToggleButton)
         private val infoButton: ImageButton = itemView.findViewById(R.id.infoButton)
         private val editButton: ImageButton = itemView.findViewById(R.id.editButton)
-        // Configuration for "Long Message" detection
         private val CHAR_THRESHOLD = 350
-
+        // 6. OPTIMIZATION: Lightweight bind for streaming
         fun bindTextOnly(message: FlexibleMessage) {
-            val text = getMessageText(message.content)
+            /*un rleaiable text only
+               val text = if (message.role == "assistant" && message.toolCalls != null && getMessageText(message.content).isBlank()) {
+                   "Tool Call: ${message.toolCalls.map { it.function.name }.distinct().joinToString()}"
+               } else {
+                   getMessageText(message.content)
+               }
+
+               val reasoningText = message.reasoning?.let { "\n\n$it" } ?: ""
+               val rawText = reasoningText + text
+               val fullText = ensureTableSpacing(rawText)
+
+               try {
+                   markwon.setMarkdown(messageTextView, fullText)
+               } catch (e: RuntimeException) {
+                   if (e.message?.contains("Prism4j") == true || e.message?.contains("entry nodes") == true) {
+                       messageTextView.text = fullText
+                   }
+               }
+                */
+            /*val text = getMessageText(message.content)
             val reasoning = message.reasoning
+            // Logic: Only add newlines if we actually have reasoning text
             val displayText = if (!reasoning.isNullOrBlank()) {
                 "$reasoning\n\n$text"
             } else {
                 text
             }
-            messageTextView.text = displayText
+            messageTextView.text = displayText*/
+            messageTextView.text = getMessageText(message.content)
+            bindReasoning(message)
+
         }
 
         fun bind(message: FlexibleMessage, position: Int, isSpeaking: Boolean, currentPosition: Int) {
+            ensureBubbleColors(itemView.context)
+            messageTextView.setTextColor(customAiTextColor ?: resolveTextColorPrimary(itemView.context))
+            buttonScrollView.visibility = if (isReaderMode) View.GONE else View.VISIBLE
+            bindReasoning(message)
             messageTextView.textSize = 16f * currentFontScale / 100f
             messageTextView.typeface = currentTypeface
 
             // 1. DISPLAY TEXT (Optimized: Uses Cache)
-            val finalContent = getPreRenderedContent(message)
-            // messageTextView.text = finalContent
-            markwon.setParsedMarkdown(messageTextView, finalContent as android.text.Spanned)
+            val finalContent = getPreRenderedContent(message, messageTextView)
+            markwon.setParsedMarkdown(messageTextView, finalContent)
 
             // 2. LOGIC TEXT (Fast extraction)
             val text = if (message.role == "assistant" && message.toolCalls != null && getMessageText(message.content).isBlank()) {
@@ -588,10 +757,17 @@ class ChatAdapter(
             }
 
             // --- NEW COLLAPSE LOGIC (INSTANT, NO POST DELAY) ---
+            // We use the raw text length to decide if it's collapsible.
+            // This is O(1) speed (instant), vs waiting for layout.
             if (text.length > CHAR_THRESHOLD) {
+                // Use a stable key for the map (message content hash is good enough here)
                 val msgKey = text.hashCode().toString()
-                val isCollapsed = collapsedStates.getOrDefault(msgKey, false) // Default Expanded (false)
 
+                // Default to FALSE (Expanded) for AI, or TRUE (Collapsed) if you prefer.
+                // Your previous code suggested AI starts expanded (false).
+                val isCollapsed = collapsedStates.getOrDefault(msgKey, false)
+
+                // Apply state immediately
                 applyCollapseState(isCollapsed)
 
                 collapseToggleButton.visibility = View.VISIBLE
@@ -603,13 +779,17 @@ class ChatAdapter(
                     val newState = !collapsedStates.getOrDefault(msgKey, false)
                     collapsedStates[msgKey] = newState
 
+                    // Apply change immediately to the view
                     applyCollapseState(newState)
                     collapseToggleButton.setImageResource(
                         if (newState) R.drawable.ic_expand_more else R.drawable.ic_expand_less2
                     )
                     onCollapse()
+                    // Note: We do NOT call notifyItemChanged here.
+                    // Changing maxLines directly is smoother and doesn't re-trigger Markdown parsing.
                 }
             } else {
+                // Short message: Always expanded, hide button
                 messageTextView.maxLines = Int.MAX_VALUE
                 messageTextView.ellipsize = null
                 collapseToggleButton.visibility = View.GONE
@@ -617,7 +797,13 @@ class ChatAdapter(
             }
             // ---------------------------------------------------
 
-            val reasoningText = message.reasoning?.let { "\n\n$it" } ?: ""
+            val cleanReasoning = getCleanReasoning(message)
+            val reasoningText = cleanReasoning.takeIf { it.isNotBlank() }
+                ?.let { "```\n$it\n```\n\n---\n\n" }
+                ?: ""
+            val fullRawMarkdown = reasoningText + text
+
+
 
             // 3. UI STATE LOGIC
             ttsButton.visibility = if (ttsAvailable) View.VISIBLE else View.GONE
@@ -626,53 +812,69 @@ class ChatAdapter(
             val isThinking = text == "working..."
             val hasActiveTools = message.toolCalls != null && message.toolCalls.isNotEmpty()
 
-            if (isError) {
-                messageContainer.setBackgroundResource(R.drawable.bg_error_message)
-            } else if (hasActiveTools) {
-                messageContainer.setBackgroundResource(R.drawable.bg_ai_message_outlined)
-            } else {
-                messageContainer.setBackgroundResource(R.drawable.bg_ai_message)
+            when {
+                isError -> messageContainer.setBackgroundResource(R.drawable.bg_error_message)
+                hasActiveTools -> {
+                    val c = customAiColor
+                    if (c != null) messageContainer.background = bubbleDrawable(itemView.context, c, strokeWidthDp = 1)
+                    else messageContainer.setBackgroundResource(R.drawable.bg_ai_message_outlined)
+                }
+
+                else -> {
+                    val c = customAiColor
+                    if (c != null) messageContainer.background = bubbleDrawable(itemView.context, c)
+                    else messageContainer.setBackgroundResource(R.drawable.bg_ai_message)
+                }
             }
+
 
             // 4. ANIMATIONS
             pulseAnimator?.cancel()
             bgColorAnimator?.cancel()
             pulseAnimator = null
             bgColorAnimator = null
-
             if (isThinking) {
-                val originalDrawable = ContextCompat.getDrawable(itemView.context, R.drawable.bg_ai_message) as GradientDrawable
+                val baseColor = customAiColor ?: 0xFF2C2C2C.toInt()
+                val darkColor = darken(baseColor, 0.75f)
+
                 val animatedDrawable = GradientDrawable().apply {
                     shape = GradientDrawable.RECTANGLE
-                    setColor(0xFF2C2C2C.toInt())
+                    setColor(baseColor)
                     cornerRadius = 16f * itemView.resources.displayMetrics.density
                 }
 
                 messageContainer.background = animatedDrawable
 
+                // 1. Alpha pulse: fades the WHOLE container (bubble + text) in and out.
+                //    This always runs — it's the primary "thinking" signal.
                 val alphaAnimator = ObjectAnimator.ofFloat(messageContainer, "alpha", 0.2f, 1f).apply {
                     duration = 4000
                     repeatCount = ObjectAnimator.INFINITE
                     repeatMode = ObjectAnimator.REVERSE
                 }
-
-                val colorAnimator = ObjectAnimator.ofArgb(
-                    animatedDrawable,
-                    "color",
-                    0xFF222f3d.toInt(),
-                    0xFF2C2C2C.toInt()
-                ).apply {
-                    duration = 2000
-                    repeatCount = ObjectAnimator.INFINITE
-                    repeatMode = ObjectAnimator.REVERSE
-                }
-
                 alphaAnimator.start()
-                colorAnimator.start()
-
                 pulseAnimator = alphaAnimator
-                bgColorAnimator = colorAnimator
-            } else {
+
+                // 2. Color pulse: background-only bonus. Skip it if the two endpoints
+                //    are identical (e.g. pure black) — it would be invisible anyway.
+                if (darkColor != baseColor) {
+                    val colorAnimator = ObjectAnimator.ofArgb(
+                        animatedDrawable,
+                        "color",
+                        darkColor,
+                        baseColor
+                    ).apply {
+                        duration = 2000
+                        repeatCount = ObjectAnimator.INFINITE
+                        repeatMode = ObjectAnimator.REVERSE
+                    }
+                    colorAnimator.start()
+                    bgColorAnimator = colorAnimator
+                } else {
+                    bgColorAnimator = null   // nothing running; stopPulse() null-checks this
+                }
+            }
+            else {
                 messageContainer.alpha = 1f
             }
 
@@ -705,10 +907,11 @@ class ChatAdapter(
             } else {
                 generatedImageView.visibility = View.GONE
             }
+            readingModeButton.setOnClickListener { onReadingMode(bindingAdapterPosition) }
+
 
             // 6. BUTTON LISTENERS (Lazy Calculation)
             exportButton.setOnClickListener { anchor ->
-                val fullRawMarkdown = ensureTableSpacing(reasoningText + text)
                 val codeBlocks = HtmlCodeBlocks.extract(fullRawMarkdown)
                 val htmlBlocks = codeBlocks.htmlBlocks
                 val popup = PopupMenu(itemView.context, anchor)
@@ -806,19 +1009,22 @@ class ChatAdapter(
                 infoButton.setOnClickListener(null)
             }
 
-            editButton.setOnClickListener {
-                // Pass the position and the raw text to the fragment
-                val fullRawMarkdown = ensureTableSpacing(reasoningText + text)
-                onEditAssistantMessage(bindingAdapterPosition, fullRawMarkdown)
-            }
             copyButton.setOnClickListener {
                 val clipboard = itemView.context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                val clip = ClipData.newPlainText("Copied Text", messageTextView.text.toString())
+                val clip = ClipData.newPlainText("Copied Text", text)
                 clipboard.setPrimaryClip(clip)
+            }
+            editButton.setOnClickListener {
+                // Pass the position and the raw text to the fragment
+                //  val fullRawMarkdown = ensureTableSpacing(reasoningText + text)
+                val fullRawMarkdown =  text
+                onEditAssistantMessage(bindingAdapterPosition, fullRawMarkdown)
             }
 
             copyButton.setOnLongClickListener {
-                val fullRawMarkdown = ensureTableSpacing(reasoningText + text)
+                // val fullRawMarkdown = ensureTableSpacing(reasoningText + text)
+
+
                 val clipboard = itemView.context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 val clip = ClipData.newPlainText("Copied Markdown", fullRawMarkdown)
                 clipboard.setPrimaryClip(clip)
@@ -829,14 +1035,16 @@ class ChatAdapter(
             shareButton.setOnClickListener {
                 val shareIntent = Intent(Intent.ACTION_SEND).apply {
                     type = "text/plain"
-                    putExtra(Intent.EXTRA_TEXT, messageTextView.text.toString())
+                    putExtra(Intent.EXTRA_TEXT, text)
                     putExtra(Intent.EXTRA_SUBJECT, "AI Assistant Message")
                 }
                 itemView.context.startActivity(Intent.createChooser(shareIntent, "Share message via"))
             }
 
             shareButton.setOnLongClickListener {
-                val fullRawMarkdown = ensureTableSpacing(reasoningText + text)
+                //val fullRawMarkdown = ensureTableSpacing(reasoningText + text)
+
+
                 val shareIntent = Intent(Intent.ACTION_SEND).apply {
                     type = "text/plain"
                     putExtra(Intent.EXTRA_TEXT, fullRawMarkdown)
@@ -855,7 +1063,8 @@ class ChatAdapter(
             ttsButton.setImageResource(iconRes)
 
             ttsButton.setOnClickListener {
-                val textToSpeak = messageTextView.text.toString()
+                val textToSpeak = text
+
                 if (textToSpeak.isNotEmpty()) {
                     ForegroundService.stopTtsSpeaking()
                     onSpeakText(textToSpeak, position)
@@ -865,7 +1074,8 @@ class ChatAdapter(
             }
 
             ttsButton.setOnLongClickListener {
-                val textToSpeak = messageTextView.text.toString()
+                val textToSpeak = text
+
                 if (textToSpeak.isNotEmpty()) {
                     ForegroundService.stopTtsSpeaking()
                     onSynthesizeToWavFile(textToSpeak, position)
@@ -897,33 +1107,36 @@ class ChatAdapter(
                     if (pdfUri != null) {
                         val context = itemView.context
 
-                        // Disable StrictMode check for file:// URI
-                        try {
-                            val m = StrictMode::class.java.getMethod("disableDeathOnFileUriExposure")
-                            m.invoke(null)
-                        } catch (e: Exception) {
-                            e.printStackTrace()
-                        }
-
-                        // Define the target folder path (keeping 'oxproxion')
-                        val path = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "oxproxion")
-
-                        // Create intent to view the folder
-                        val intent = Intent(Intent.ACTION_VIEW)
-                        intent.setDataAndType(Uri.fromFile(path), "resource/folder")
-                        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-
-                        // Create the system chooser intent
-                        val chooserIntent = Intent.createChooser(intent, "Open Folder")
-
-                        // Show Snackbar with the action
                         Snackbar.make(itemView, "PDF saved to Downloads", Snackbar.LENGTH_LONG)
                             .setAction("Open Folder") {
-                                context.startActivity(chooserIntent)
+                                val path = File(
+                                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                                    "oxproxion"
+                                )
+
+                                val intent = Intent(Intent.ACTION_VIEW).apply {
+                                    setDataAndType(Uri.fromFile(path), "resource/folder")
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                                }
+
+                                // StrictMode hack for the file:// folder URI (same as before)
+                                try {
+                                    val m = StrictMode::class.java.getMethod("disableDeathOnFileUriExposure")
+                                    m.invoke(null)
+                                } catch (e: Exception) {
+                                    e.printStackTrace()
+                                }
+
+                                // ✅ No setPackage(): system chooser offers ALL file managers
+                                try {
+                                    context.startActivity(Intent.createChooser(intent, "Open folder with"))
+                                } catch (e: ActivityNotFoundException) {
+                                    Toast.makeText(context, "No file manager found", Toast.LENGTH_SHORT).show()
+                                }
                             }
                             .show()
                     } else {
-                        // Keep the failure toast as it provides immediate error feedback
                         Toast.makeText(itemView.context, "Failed to save PDF", Toast.LENGTH_SHORT).show()
                     }
                 }
@@ -936,13 +1149,138 @@ class ChatAdapter(
             bgColorAnimator = null
             messageContainer.alpha = 1f
             messageContainer.clearAnimation()
-            messageContainer.background = ContextCompat.getDrawable(itemView.context, R.drawable.bg_ai_message)
+
+            val c = customAiColor
+            messageContainer.background =
+                if (c != null) bubbleDrawable(itemView.context,c )
+                else ContextCompat.getDrawable(itemView.context, R.drawable.bg_ai_message)
         }
 
         private fun applyCollapseState(isCollapsed: Boolean) {
             messageTextView.maxLines = if (isCollapsed) 4 else Int.MAX_VALUE
             messageTextView.ellipsize = if (isCollapsed) android.text.TextUtils.TruncateAt.END else null
         }
+        private fun bindReasoning(message: FlexibleMessage) {
+            val reasoning = getCleanReasoning(message)
+            val prefs = SharedPreferencesHelper(itemView.context)
+            val suppress = prefs.getAdvancedReasoningEnabled() && prefs.getReasoningExclude()
+            if (reasoning.isBlank() || suppress) {
+                reasoningContainer.visibility = View.GONE
+                return
+            }
+            reasoningContainer.visibility = View.VISIBLE
+            reasoningTextView.text = reasoning
+            reasoningTextView.textSize = 13f * currentFontScale / 100f
+            reasoningTextView.typeface = Typeface.create(currentTypeface, Typeface.ITALIC)
+
+
+            val msgKey = "reasoning_${reasoning.hashCode()}"
+            val isCollapsed = collapsedStates.getOrDefault(msgKey, true) // default COLLAPSED
+
+            applyReasoningCollapse(isCollapsed)
+            reasoningToggleButton.setImageResource(
+                if (isCollapsed) R.drawable.ic_expand_more else R.drawable.ic_expand_less2
+            )
+
+            val toggle = {
+                val newState = !collapsedStates.getOrDefault(msgKey, true)
+                collapsedStates[msgKey] = newState
+                applyReasoningCollapse(newState)
+                reasoningToggleButton.setImageResource(
+                    if (newState) R.drawable.ic_expand_more else R.drawable.ic_expand_less2
+                )
+            }
+            reasoningToggleButton.setOnClickListener { toggle() }
+            reasoningHeader.setOnClickListener { toggle() }  // tap the header too
+
+            reasoningCopyButton.setOnClickListener {
+                val clipboard = itemView.context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                clipboard.setPrimaryClip(ClipData.newPlainText("Copied Reasoning", reasoning))
+            }
+        }
+
+        private fun applyReasoningCollapse(collapsed: Boolean) {
+            reasoningTextView.maxLines = if (collapsed) 3 else Int.MAX_VALUE
+            reasoningTextView.ellipsize = if (collapsed) android.text.TextUtils.TruncateAt.END else null
+        }
+
+        private fun getCleanReasoning(message: FlexibleMessage): String {
+            var r = message.reasoning ?: return ""
+            r = r.trim()
+            if (r.startsWith("```")) {           // legacy format only
+                r = r.removePrefix("```").trim()
+                val fence = r.lastIndexOf("```")
+                if (fence != -1) r = r.substring(0, fence)
+            }
+            // raw format (new): untouched, internal backticks preserved
+            return r.replace(Regex("\\n*-{3,}\\s*$"), "").trim()
+        }
+
+
+
+
+
     }
+    private fun ensureBubbleColors(context: Context) {
+        if (bubbleColorsLoaded) return
+        bubbleColorsLoaded = true
+        val prefs = SharedPreferencesHelper(context)
+        customAiColor = prefs.getAiBubbleColor(context)
+        customUserColor = prefs.getUserBubbleColor(context)
+        customAiTextColor = prefs.getAiTextColor(context)
+        customUserTextColor = prefs.getUserTextColor(context)
+    }
+
+    /** Call from ChatFragment.onResume() so returning from settings updates without recreate. */
+    fun refreshBubbleColors() {
+        bubbleColorsLoaded = false
+        notifyDataSetChanged()
+    }
+
+    private fun bubbleDrawable(
+        context: Context,
+        color: Int,
+        strokeWidthDp: Int = 0,
+        strokeColor: Int = 0xFFA0610A.toInt()   // your existing outline color
+    ): GradientDrawable = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        setColor(color)
+        cornerRadius = 16f * context.resources.displayMetrics.density
+        if (strokeWidthDp > 0) {
+            setStroke(
+                strokeWidthDp * context.resources.displayMetrics.density.toInt(),
+                strokeColor
+            )
+        }
+    }
+    private fun darken(color: Int, factor: Float): Int {
+        val r = (color shr 16 and 0xFF)
+        val g = (color shr 8 and 0xFF)
+        val b = (color and 0xFF)
+        return (color and 0xFF000000.toInt()) or
+                ((r * factor).toInt() shl 16) or
+                ((g * factor).toInt() shl 8) or
+                (b * factor).toInt()
+    }
+    fun lastAssistantPosition(): Int? =
+        messages.indexOfLast { it.role == "assistant" }.takeIf { it >= 0 }
+    private fun resolveTextColorPrimary(context: Context): Int {
+        val tv = android.util.TypedValue()
+        context.theme.resolveAttribute(android.R.attr.textColorPrimary, tv, true)
+        return when {
+            // Attr resolved to a plain color — use it directly
+            tv.type >= android.util.TypedValue.TYPE_FIRST_COLOR_INT &&
+                    tv.type <= android.util.TypedValue.TYPE_LAST_COLOR_INT -> tv.data
+
+            // Attr resolved to a ColorStateList resource — get its default color
+            tv.resourceId != 0 -> ContextCompat.getColor(context, tv.resourceId)
+
+            // Shouldn't happen, but don't crash on it
+            else -> Color.BLACK
+        }
+    }
+
+
     inner class HiddenViewHolder(itemView: View) : RecyclerView.ViewHolder(itemView)
+
 }

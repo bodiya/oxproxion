@@ -15,6 +15,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.appbar.MaterialToolbar
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import kotlinx.coroutines.launch
 import kotlin.time.Duration.Companion.milliseconds
 
@@ -60,6 +61,10 @@ class LanModelsFragment : Fragment() {
 
         val toolbar = view.findViewById<MaterialToolbar>(R.id.toolbar)
         val provider = viewModel.getCurrentLanProvider()
+        // Unload-all only exists for Nativ
+        toolbar.menu.findItem(R.id.action_unload_all)?.isVisible = (provider == "nativ")
+        val isNativ = provider == "nativ"
+        val supportsLoadUnload = !isNativ && (provider == "llama_cpp" || provider == "omlx")
         val title = when (provider) {
             "lm_studio" -> "LM Studio Models"
             "llama_cpp" -> "llama.cpp Models"
@@ -67,13 +72,14 @@ class LanModelsFragment : Fragment() {
             "ollama" -> "Ollama Models"
             "omlx" -> "oMLX Models"
             "hermes_agent" -> "Hermes Agent Model"
+            "nativ" -> "Nativ Models"
             else -> "LAN Models"
         }
         toolbar.title = title
 
         // CANCEL BEFORE BACK
         toolbar.setNavigationOnClickListener {
-            viewModel.cancelCurrentRequest()
+            viewModel.cancelLanModelsFetch()
             parentFragmentManager.popBackStack()
         }
 
@@ -84,6 +90,32 @@ class LanModelsFragment : Fragment() {
                     checkLocalNetworkAndFetch()
                     true
                 }
+                R.id.action_unload_all -> {
+                    if (provider == "nativ") {
+                        MaterialAlertDialogBuilder(requireContext())
+                            .setTitle("Unload all models?")
+                            .setMessage("This unloads every resident model on the Nativ server.")
+                            .setNegativeButton("Cancel", null)
+                            .setPositiveButton("Unload") { _, _ ->
+                                viewLifecycleOwner.lifecycleScope.launch {
+                                    try {
+                                        if (viewModel.unloadAllNativModels()) {
+                                            Toast.makeText(context, "All Nativ models unloaded", Toast.LENGTH_SHORT).show()
+                                        } else {
+                                            Toast.makeText(context, "Server returned unsuccessful unload", Toast.LENGTH_SHORT).show()
+                                        }
+                                    } catch (e: Exception) {
+                                        Toast.makeText(context, "Failed to unload: ${e.message}", Toast.LENGTH_SHORT).show()
+                                    } finally {
+                                        viewModel.startLanModelsFetch()
+                                    }
+                                }
+                            }
+                            .show()
+                    }
+                    true
+                }
+
                 else -> false
             }
         }
@@ -92,20 +124,19 @@ class LanModelsFragment : Fragment() {
         recyclerView.layoutManager = LinearLayoutManager(context)
 
         // Pass provider to adapter to determine eject button visibility
-        val isLlamaCpp = provider == "llama_cpp"
+        //val isLlamaCpp = provider == "llama_cpp"
+
         adapter = LanModelsAdapter(
             models = emptyList(),
-            isLlamaCppProvider = isLlamaCpp,
-            onItemClicked = { model ->
-                addModel(model)
-            },
-            onEjectClicked = if (isLlamaCpp) { model ->
-                unloadModel(model)
-            } else null,
-            onLoadClicked = if (isLlamaCpp) { model ->
-                loadModel(model)
-            } else null
+            supportsLoadUnload = supportsLoadUnload,
+            showStatusIcons = isNativ,
+            onItemClicked = { model -> addModel(model) },
+            onEjectClicked = if (supportsLoadUnload) { model -> unloadModel(model) } else null,
+            onLoadClicked = if (supportsLoadUnload) { model -> loadModel(model) } else null,
+            onStatusLoadClicked = if (isNativ) { model -> loadNativFromStatusIcon(model) } else null
         )
+
+
         recyclerView.adapter = adapter
 
         // OBSERVE MODELS (REACTIVE)
@@ -121,6 +152,7 @@ class LanModelsFragment : Fragment() {
                     "mlx_lm" -> "No MLX LM models found.\nMake sure MLX LM server is running and has models loaded."
                     "ollama" -> "No Ollama models found.\nMake sure Ollama is installed and has models pulled."
                     "omlx" -> "No oMLX models found.\nMake sure oMLX is installed and has models pulled."
+                    "nativ" -> "No Nativ models found.\nMake sure Nativ is installed and has models pulled."
                     "hermes_agent" -> "No Hermes Agent models found.\nMake sure Hermes Agent server is running and has models loaded."
                     else -> "No models found."
                 }
@@ -165,10 +197,56 @@ class LanModelsFragment : Fragment() {
             Toast.makeText(context, "Model with this API Identifier already exists.", Toast.LENGTH_SHORT).show()
         } else {
             viewModel.addCustomModel(model)
-            val provider = viewModel.getCurrentLanProvider()
             Toast.makeText(context, "LAN Model added: ${model.displayName}", Toast.LENGTH_SHORT).show()
+            showEditCapabilitiesPrompt(model)
         }
     }
+    private fun showEditCapabilitiesPrompt(model: LlmModel) {
+        val dialog =  MaterialAlertDialogBuilder(requireContext())
+            .setTitle("Edit Model Capabilities Now?")
+            .setPositiveButton("Yes") { _, _ -> showEditModelDialog(model) }
+            .setNegativeButton("No", null)
+            .create()
+        dialog.show()
+        dialog.window?.setBackgroundDrawableResource(R.drawable.rounded_dialog_bg)
+    }
+
+    private fun showEditModelDialog(modelToEdit: LlmModel) {
+        val dialog = EditModelDialogFragment().apply {
+            arguments = Bundle().apply {
+                putString("displayName", modelToEdit.displayName)
+                putString("apiIdentifier", modelToEdit.apiIdentifier)
+                putBoolean("isVisionCapable", modelToEdit.isVisionCapable)
+                putBoolean("isReasoningCapable", modelToEdit.isReasoningCapable)
+                putBoolean("isImageGenerationCapable", modelToEdit.isImageGenerationCapable)
+                putBoolean("isTranscription", modelToEdit.isTranscription)
+                putLong("created", modelToEdit.created)
+                putBoolean("isLANModel", modelToEdit.isLANModel)
+                putBoolean("isFree", modelToEdit.isFree)
+            }
+        }
+        dialog.onModelUpdated = { old, new -> viewModel.updateCustomModel(old, new) }
+        dialog.show(parentFragmentManager, "edit_model_dialog")
+    }
+    private fun loadNativFromStatusIcon(model: LlmModel) {
+        adapter.setLoadingState(model.apiIdentifier, true)
+        viewLifecycleOwner.lifecycleScope.launch {
+            try {
+                if (viewModel.loadNativModel(model)) {
+                    Toast.makeText(context, "Loaded: ${model.displayName}", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(context, "Server returned unsuccessful load", Toast.LENGTH_SHORT).show()
+                }
+            } catch (e: Exception) {
+                Toast.makeText(context, "Failed to load: ${e.message}", Toast.LENGTH_SHORT).show()
+            } finally {
+                kotlinx.coroutines.delay(1600.milliseconds)
+                adapter.setLoadingState(model.apiIdentifier, false)
+                viewModel.startLanModelsFetch()
+            }
+        }
+    }
+
     private fun loadModel(model: LlmModel) {
         // Show spinner for this model
         adapter.setLoadingState(model.apiIdentifier, true)
@@ -176,7 +254,7 @@ class LanModelsFragment : Fragment() {
         viewLifecycleOwner.lifecycleScope.launch {
             try {
                 Toast.makeText(context, "Loading model, please wait...", Toast.LENGTH_SHORT).show()
-                val success = viewModel.loadLlamaCppModel(model)
+                val success = viewModel.loadLanModel(model)
                 if (success) {
                     Toast.makeText(context, "Loaded model: ${model.apiIdentifier}", Toast.LENGTH_SHORT).show()
 
@@ -200,7 +278,7 @@ class LanModelsFragment : Fragment() {
 
         viewLifecycleOwner.lifecycleScope.launch {
             try {
-                val success = viewModel.unloadLlamaCppModel(model)
+                val success = viewModel.unloadLanModel(model)
                 if (success) {
                     Toast.makeText(context, "Unloaded model: ${model.apiIdentifier}", Toast.LENGTH_SHORT).show()
 
@@ -220,6 +298,6 @@ class LanModelsFragment : Fragment() {
 
     override fun onDestroyView() {
         super.onDestroyView()
-        viewModel.cancelCurrentRequest()
+        viewModel.cancelLanModelsFetch()
     }
 }

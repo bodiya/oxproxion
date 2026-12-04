@@ -39,6 +39,8 @@ data class ChatRequest(
     @SerialName("image_config")  // NEW: Optional for Gemini
     val imageConfig: ImageConfig? = null,
     val plugins: List<Plugin>? = null,
+    @SerialName("enable_thinking")
+    val enableThinking: Boolean? = null,
     @SerialName("web_search_options")
     val webSearchOptions: WebSearchOptions? = null
 )
@@ -49,13 +51,13 @@ data class ImageConfig(
     val aspectRatio: String  // e.g., "16:9"
 )
 
-@Serializable
+/*@Serializable
 data class Message(
     val role: String,
     val content: String?,
     val toolCalls: List<ToolCall>? = null,
     val annotations: List<Annotation>? = null
-)
+)*/
 
 
 @Serializable
@@ -66,10 +68,9 @@ data class FlexibleMessage(
     val toolCalls: List<ToolCall>? = null,
     @SerialName("tool_call_id")
     val toolCallId: String? = null,
-    val toolsUsed: Boolean = false,  // NEW: Flag for visual indication (true if tools were involved in this
     val reasoning: String? = null,
     val thinking: String? = null,
-    @SerialName("image_uri")  // NEW: String for serialization (parse to Uri later)
+    @Transient
     val imageUri: String? = null,  // For user/generated images (original Uri.toString())
     @Transient
     val modelUsed: String? = null,  // Model that produced this assistant message; never sent to the API
@@ -134,7 +135,7 @@ data class ChatResponse(
     val provider: String? = null,
     val model: String,
     val `object`: String,
-    val created: Long,
+    val created: Long? = null,
     val choices: List<Choice>,
     val usage: UsageResponse? = null,
     val citations: List<String>? = null
@@ -170,6 +171,8 @@ data class MessageResponse(
     val annotations: List<Annotation>? = null,
     val images: List<ImageResponse>? = null,
     val reasoning: String? = null,
+    @SerialName("reasoning_content")
+    val reasoningContent: String? = null,
     val thinking: String? = null,
     val reasoning_details: List<ReasoningDetail>? = null
 )
@@ -210,7 +213,7 @@ data class UsageResponse(
 
 @Serializable
 data class PromptTokensDetails(
-    val cached_tokens: Int
+    val cached_tokens: Int = 0
 )
 
 @Serializable
@@ -220,7 +223,7 @@ data class CostDetails(
 
 @Serializable
 data class CompletionTokensDetails(
-    val reasoning_tokens: Int
+    val reasoning_tokens: Int = 0
 )
 @Serializable
 data class ImageData(
@@ -230,7 +233,8 @@ data class ImageData(
 @Serializable
 data class Tool(
     val type: String,
-    val function: FunctionTool? = null
+    val function: FunctionTool? = null,
+    val parameters: JsonObject? = null  // NEW: server tool config
 )
 
 @Serializable
@@ -242,7 +246,7 @@ data class FunctionTool(
 
 @Serializable
 data class ToolCall(
-    val id: String,
+    val id: String = "",
     val type: String,
     val function: FunctionCall
 )
@@ -283,15 +287,16 @@ data class SearchSource(
 
 @Serializable
 data class StreamedChatResponse(
-    val id: String,
-    val model: String,
-    val `object`: String,
-    val created: Long,
-    val choices: List<StreamedChoice>,
+    val id: String? = null,
+    val model: String? = null,
+    val `object`: String? = null,
+    val created: Long? = null,
+    val choices: List<StreamedChoice> = emptyList(),
     val provider: String? = null,
     val error: ApiError? = null,
     val usage: UsageResponse? = null  // Final chunk carries usage when accounting is requested
 )
+
 
 @Serializable
 data class ApiError(
@@ -316,6 +321,8 @@ data class StreamedDelta(
     val annotations: List<Annotation>? = null,
     val images: List<ImageResponse>? = null,
     val audio: AudioDelta? = null,
+    @SerialName("reasoning_content")
+    val reasoningContent: String? = null,
     val reasoning: String? = null,
     val reasoning_details: List<ReasoningDetail>? = null
 )
